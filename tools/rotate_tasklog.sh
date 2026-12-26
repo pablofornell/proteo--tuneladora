@@ -257,6 +257,14 @@ rotate_one() {
   mrel="${machine_dir#"$MACHINES_DIR"/}"
   archive_dir="$vault_dir/archive"
 
+  # Same lock as tools/log_entry.sh (the vault directory), so that an entry added while
+  # this runs is not overwritten. log_entry.sh already holds it when it calls us.
+  if (( ! DRY_RUN )) && [[ -z "${TUNELADORA_VAULT_LOCKED:-}" ]]; then
+    [[ -z "${LOCK_FD:-}" ]] || exec {LOCK_FD}<&-
+    exec {LOCK_FD}< "$vault_dir"
+    flock -w 30 "$LOCK_FD" || die "$machine — another writer holds this vault"
+  fi
+
   local wd="$TMPDIR_ROOT/$machine"
   rm -rf -- "$wd"; mkdir -p "$wd"
 

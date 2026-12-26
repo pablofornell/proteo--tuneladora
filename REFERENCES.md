@@ -46,7 +46,9 @@ frontmatter field (`SPEC.md §1.2`).
 tools/new_machine.sh my-server --type bare-metal
 tools/new_machine.sh my-vm     --type vm     --parent my-server
 tools/new_machine.sh my-ct     --type lxc    --parent my-server
-tools/new_machine.sh my-ct     --type lxc    --parent my-server --hosts-children
+tools/new_machine.sh my-dock   --type lxc    --parent my-server --hosts-children
+tools/new_machine.sh my-app    --type docker --parent my-dock     # a parent at any depth
+tools/new_machine.sh my-vps    --type vm                          # hypervisor not managed here
 ```
 
 Never create the folder structure by hand. Then follow the matching workflow:
@@ -87,7 +89,7 @@ Links are **path-qualified, relative to `machines/`**:
 [[hef-nas-4800/vault/06_BACKUPS]]
 ```
 
-Bare `[[02_SERVICES]]` is ambiguous across eight machines and is not used — including
+Bare `[[02_SERVICES]]` is ambiguous across machines and is not used — including
 inside a machine's own vault.
 
 ## Relevant links

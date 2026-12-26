@@ -1,5 +1,5 @@
 ---
-description: Drive workflows/ADD_CONTAINER.md to onboard an LXC or Docker container as a child machine under an existing parent. LXC is fully autonomous; Docker needs the operator for shell access.
+description: Drive workflows/ADD_CONTAINER.md to onboard an LXC or Docker container as a child machine under an existing parent. Both are fully autonomous once the parent is managed.
 argument-hint: <name> --parent <parent> --type lxc|docker
 ---
 
@@ -13,11 +13,19 @@ guess a parent or infer a type from the name.
 **Read `workflows/ADD_CONTAINER.md` now** — it is the authority; this command is the
 driver around it.
 
+## Is it a machine at all?
+
+A Docker container is normally a **service of the LXC, VM or host that runs its engine**, not
+a machine (`SPEC.md §1.2`): add a row to that machine's `08_CONTAINERS.md` and
+`02_SERVICES.md`, and stop. Continue with `--type docker` only if the operator wants it to
+have its own rules and history. Its `--parent` is then the machine running Docker (for
+example an LXC), never the hypervisor under it.
+
 ## Preconditions (check before anything)
 
-- The parent exists at `machines/<parent>/` (or `machines/<grandparent>/VMs/<parent>/`)
-  and is operational. Read the parent's `STATE.md` (L1).
-- LXC: the container already exists in Proxmox — `ssh <parent> "pct list"`.
+- The parent is a managed machine, at any depth in the tree, and is operational:
+  `tools/fleet.sh brief <parent>`. Its `CLAUDE.md` says how it lists and enters guests.
+- LXC: the container already exists, e.g. on Proxmox `ssh <parent> "sudo pct list"`.
 - Docker: the container is already running — `ssh <parent> "docker ps"`.
 
 If a precondition fails, report it and stop. This workflow onboards an existing
@@ -28,8 +36,8 @@ container into the repo; it does not create one.
 ## Phase A — AGENT: scaffolding
 
 ```bash
-# lxc    → machines/<parent>/CTs/LXC/<name>/
-# docker → machines/<parent>/CTs/Docker/<name>/
+# lxc    → <parent folder>/CTs/LXC/<name>/
+# docker → <parent folder>/CTs/Docker/<name>/
 ./tools/new_machine.sh <name> --type <type> --parent <parent>
 ```
 
@@ -37,11 +45,9 @@ Add `--hosts-children` **only if this container itself hosts machines** — an L
 running a Docker engine, for example. `bare-metal` and `vm` always get
 `vault/08_CONTAINERS.md`; an `lxc`/`docker` leaf gets it only with that flag, and
 `validate.sh` FAILs a machine that has children in the tree but no `08_CONTAINERS.md`.
-The full CLI is `<machine-name> [--type ...] [--parent <name>] [--hosts-children]` —
-there are no other flags.
 
-The script prints an SSH config snippet. **Do not add it to `~/.ssh/config` yet** —
-wait for Phase B to confirm the real IP / container name.
+For an LXC the script prints an SSH config snippet. **Do not add it to `~/.ssh/config`
+yet** — wait for Phase B to confirm the real IP.
 
 ---
 
@@ -53,9 +59,9 @@ lifecycle.
 **LXC** — record the VMID and IP:
 
 ```bash
-ssh <parent> "pct list"
-ssh <parent> "pct exec <vmid> -- ip -4 addr show eth0 | grep inet"
-ssh <parent> "pct exec <vmid> -- systemctl is-active ssh"
+ssh <parent> "sudo pct list"
+ssh <parent> "sudo pct exec <vmid> -- ip -4 addr show eth0 | grep inet"
+ssh <parent> "sudo pct exec <vmid> -- systemctl is-active ssh"
 ```
 
 **Docker** — record the container name/ID and its network:
@@ -87,24 +93,13 @@ ssh <parent> "bash /tmp/setup_tuneladora_target.sh \
 
 Then add the Phase A snippet to `~/.ssh/config` (`ProxyJump <parent>`) and test.
 
-### ⏸ HANDOFF — Docker only: AGENT → HUMAN
+### Docker — nothing to configure
 
-Docker children use `ProxyCommand ssh <parent> docker exec -i <name> /bin/sh` — no
-SSH daemon and no credentials inside the container.
-
-Give the operator the snippet and ask them to add it and confirm:
+There is no SSH daemon inside, so there is no alias and no `~/.ssh/config` entry
+(`ssh_alias: null`). Once `container_id` is in `STATE.md`, check access through the parent:
 
 ```bash
-ssh <name> "whoami"
-```
-
-**Wait for their confirmation.** If the image has `/bin/bash` rather than `/bin/sh`,
-they will need the ProxyCommand adjusted — ask which shell exists.
-
-Then check the toolchain:
-
-```bash
-ssh <name> "which bash python3 curl 2>/dev/null || true"
+tools/fleet.sh run --machine <name> -- 'whoami; which bash python3 curl'
 ```
 
 > Docker containers do **not** use the `tuneladora` user model — commands run as the
@@ -116,62 +111,16 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
 
 ## Phase D — AGENT: finalise
 
-1. **[sequential]** Complete `STATE.md` with the Phase B data. Keys stay in this
-   canonical order and the enums are closed — `tools/validate.sh` FAILs on any other
-   value (`SPEC.md §1.1`).
+1. **[sequential]** Complete `STATE.md` with the Phase B data. Read `SPEC.md §1.1`–`§1.4`
+   first: keys, order, enums and the rules for `depends_on` / `provides_to` are there, and
+   `tools/validate.sh` FAILs anything else. What differs by type:
 
-   **LXC:**
-
-   ```yaml
-   ---
-   machine: <name>
-   type: lxc                      # bare-metal | vm | lxc | docker
-   parent: <parent>
-   container_id: 106              # the Proxmox VMID, as an integer
-   connection: proxyjump          # direct | proxyjump | docker-exec
-   ssh_alias: <name>
-   ip: 192.168.0.10
-   ip_assignment: static          # static | dhcp | none
-   status: running                # running | stopped | unknown
-   os: "Debian 12"
-   depends_on: []                 # service-level only — see below
-   provides_to: []
-   backups:
-     configured: false
-     destination: null
-     last_verified: null
-   auto_updates:
-     configured: true
-     tool: unattended-upgrades
-     schedule: "daily"
-   last_reconciled: 2026-09-12    # YYYY-MM-DD
-   ---
-   ```
-
-   **Docker** — same shape, with these fields different:
-
-   ```yaml
-   type: docker
-   container_id: my-app-container # the Docker container name, a string
-   connection: docker-exec        # NOT "proxycommand-docker-exec"
-   ip: null
-   ip_assignment: none            # "none" = no IP of its own (host network).
-                                  # Use static/dhcp when it does have one.
-   ```
-
-   - There is **no `children` key** — the directory tree is the topology, and
-     `validate.sh` FAILs if you add one.
-   - `depends_on` / `provides_to` are lists of mappings, and every `machine:` they
-     name must resolve to a real machine folder:
-     ```yaml
-     depends_on:
-       - machine: <parent>
-         role: hypervisor
-         detail: "lifecycle managed with pct on the parent"
-     ```
-     Record a relationship only when it is a real **service-level** dependency
-     (`SPEC.md §1.2`). Plain containment is already carried by `parent` — do not
-     restate the tree here just because this node has one.
+   | Key | LXC | Docker |
+   |-----|-----|--------|
+   | `container_id` | guest ID, an integer | container name |
+   | `connection` | `proxyjump` | `docker-exec` |
+   | `ssh_alias` | `<name>` | `null` |
+   | `ip` / `ip_assignment` | its address / `static` or `dhcp` | the same, or `null` / `none` on the host network |
 
 2. **[parallel — launch as `machine-operator` subagents in one message]**
    - Populate `CONTEXT.md` and the vault from discovery (OS, resources, network).
@@ -180,7 +129,7 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
      `ssh <name> "whoami"` → `tuneladora`.
 
 3. **[sequential — after 2]** Update the **parent's** `vault/08_CONTAINERS.md` with a
-   row for this child: name, type, container_id, ip, connection, status, folder path.
+   row for this child, following the columns the table already has.
    This is the parent's file; the child never maintains its own children list.
 
 4. **[sequential — after 2]** Write the child's `CLAUDE.md`: the real connection
@@ -189,19 +138,17 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
    and any restart-required quirks found during setup.
 
 5. **[sequential]** Log the setup in **both** `03_TASK_LOG.md` files — the child's and
-   the parent's — via `vault-writer`.
+   the parent's — with `tools/log_entry.sh`.
 
 ---
 
 ## Finish
 
 ```bash
-./tools/validate.sh --machine <name>
-./tools/validate.sh --machine <parent>     # the child changed the parent's records too
+./tools/validate.sh --machine <name> --machine <parent>   # must be 0 FAIL
+./tools/reconcile.sh --machine <name> --write             # record vs. reality
+./tools/fleet_index.sh
 ```
-
-(`validate.sh` takes `--quiet` and `--machine <name>` only; a bare name is rejected
-with "Unknown option". Exit status is 0 when nothing FAILed, 1 otherwise.)
 
 Report the result and print the `/connect <name>` briefing.
 

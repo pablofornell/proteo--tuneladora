@@ -149,12 +149,14 @@ into a file under `machines/`. Record where the live value lives (`SPEC.md §5`)
 ```bash
 tools/validate.sh --machine <name>      # must be 0 FAIL
 tools/reconcile.sh --machine <name>     # record vs. what the appliance actually reports
+tools/fleet_index.sh                    # refresh the generated fleet report
 ```
 
 `reconcile.sh` is read-only over SSH and never writes to the appliance. `--offline` skips
 SSH entirely; `--write` updates only `last_reconciled:` and `status:` in `STATE.md`.
 Expect an appliance to produce findings a Linux host does not — restricted commands,
-missing `systemctl` units, unreadable paths. Record those in `vault/04_NOTES.md` so the
+missing `systemctl` units, unreadable paths. An appliance with no POSIX shell is reported as
+reachable and nothing more; check the rest by hand. Record those in `vault/04_NOTES.md` so the
 next run is interpreted correctly instead of re-investigated.
 
 ---

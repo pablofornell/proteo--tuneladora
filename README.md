@@ -1,6 +1,7 @@
 # Tuneladora
 
-SSH connection hub operated by an LLM assistant to manage a homelab. The assistant
+SSH connection hub operated by an LLM assistant to manage a fleet of machines, from a
+homelab to a data centre. The assistant
 connects over SSH, executes tasks, and keeps a persistent, Obsidian-compatible written
 memory of every machine under `machines/`.
 
@@ -8,8 +9,31 @@ memory of every machine under `machines/`.
   schema, reading tiers, rotation, redaction, linking. Read it first.
 - [`CLAUDE.md`](CLAUDE.md) — operating rules for the agent.
 - [`AGENTS.md`](AGENTS.md) — agent entry point and standing saved-key SSH policy.
-- [`workflows/`](workflows/) — onboarding procedures.
+- [`workflows/`](workflows/) — onboarding procedures, for machines and for deployed apps.
 - [`REFERENCES.md`](REFERENCES.md) — naming conventions and links.
+
+## Two repositories
+
+This repo holds the **workflow** only. `machines/` holds the records of your machines; it is
+ignored here and is a git repo of its own, so each history shows one kind of change:
+
+```bash
+git status                 # workflow changes
+git -C machines status     # machine records
+```
+
+## Working with the fleet
+
+```bash
+tools/fleet.sh list --type lxc --under hef-proxmox   # which machines match
+tools/fleet.sh brief hef-net                         # what to read before touching one
+tools/fleet.sh impact hef-net                        # what breaks if it goes down
+tools/fleet.sh run --os debian -- 'uptime'           # inspect many at once, in parallel
+```
+
+Group machines with the optional `site` and `tags` keys of `STATE.md` (`SPEC.md §1.4`), then
+address them with `--site` and `--tag`. Changes to a group go through `/fleet`: one canary,
+then waves, stopping on the first failure.
 
 ## SSH setup
 
@@ -103,13 +127,14 @@ AGENTS.md                          # agent entry point and saved-key SSH policy
 CLAUDE.md                          # agent operating rules
 CONTEXT.md / REFERENCES.md / TODO.md
 tools/                             # scaffolding, validation, reconciliation, rotation
-workflows/                         # ADD_MACHINE.md, ADD_CONTAINER.md, ADD_NAS.md
+workflows/                         # ADD_*.md, one per kind of thing to onboard
 .claude/
 ├── agents/                        # machine-operator, vault-writer, drift-auditor
-├── commands/                      # /connect /task /add-machine /add-container /audit
+├── commands/                      # /connect /task /fleet /add-machine /add-container /audit
 ├── hooks/                         # root-SSH block, secret-write block, repo validation
 └── settings.json
-machines/                          # ONE Obsidian vault, rooted here
+machines/                          # ONE Obsidian vault, rooted here; separate git repo
+├── 00_FLEET.md                    # generated report (tools/fleet_index.sh)
 ├── .obsidian/                     # the single vault config, one only (SPEC.md §7)
 └── <host>/                        # bare-metal host — a root node
     ├── STATE.md                   # identity, topology, services, open issues (SPEC.md §1)
@@ -133,7 +158,7 @@ machines/                          # ONE Obsidian vault, rooted here
     ├── VMs/<name>/                # same layout, recursively
     └── CTs/
         ├── LXC/<name>/            # same layout, recursively
-        └── Docker/<name>/         # same layout, recursively
+        └── Docker/<name>/         # rare: only under the machine running Docker
 ```
 
 The **directory tree is the topology**. There is no `children:` field anywhere: a
@@ -144,14 +169,19 @@ Machines are scaffolded with `tools/new_machine.sh`, never by hand.
 
 ## Tooling
 
-All four scripts live in `tools/` and are run from the repo root. `validate.sh` and
-`reconcile.sh` are also what the `/audit` command and the repo's `Stop` hook use.
+The scripts live in `tools/` and share `tools/lib.sh`. `/audit` uses `validate.sh` and
+`reconcile.sh`; the repo's `Stop` hook runs `validate.sh` on the machines whose records
+changed.
 
 | Script | What it does |
 |--------|--------------|
-| `new_machine.sh <name> [--type bare-metal\|vm\|lxc\|docker] [--parent <name>] [--hosts-children]` | Scaffolds a machine folder to `SPEC.md`: `STATE.md`, context files, the canonical vault, `archive/`, `TOOLS/`, and an `~/.ssh/config` snippet. `--hosts-children` forces `08_CONTAINERS.md` on an LXC/Docker node that itself hosts machines; bare-metal and VMs always get it. |
-| `validate.sh [--quiet] [--machine <name>]` | Structural validation: required files, `STATE.md` schema and enum validity, legacy leftovers, referential integrity of `parent`/`depends_on`/`provides_to`, a secret scan over every markdown file under `machines/`, task-log length, L1 context budget, and dangling documentation references. Exits 0 when there is no FAIL. |
-| `reconcile.sh [--machine <name>] [--offline] [--json] [--write]` | Documentation-vs-reality drift detection over SSH: `STATE.md` ip/status/os/parent/type against the live host, `08_CONTAINERS.md` against `pct`/`qm` and the folders on disk, disk-usage thresholds, the systemd units named in `STATE.md`, and `TOOLS/` against the deployed copies. Read-only against remote machines; `--write` touches only `last_reconciled:` and `status:`. Exits 0 clean, 1 drift, 2 tool error. |
+| `fleet.sh list\|path\|brief\|impact\|run` | Query the fleet and inspect many machines in parallel. `--help` lists the selectors. |
+| `log_entry.sh --machine <name> [--dry-run]` | Adds one task-log entry from stdin: checks the seven fields, scans for secrets, inserts at the top, rotates. |
+| `fleet_index.sh [--output <file>] [--stdout]` | Regenerates `machines/00_FLEET.md`: inventory, dependency graph, unreciprocated edges, backup and update posture, open issues. |
+| `test.sh` | Regression tests for these scripts, against a throwaway fleet with a stubbed `ssh`. Run it after changing any of them. |
+| `new_machine.sh <name> [--type bare-metal\|vm\|lxc\|docker] [--parent <name>] [--hosts-children]` | Scaffolds a machine folder to `SPEC.md`: `STATE.md`, context files, the canonical vault, `archive/`, `TOOLS/`, and an `~/.ssh/config` snippet. `--hosts-children` forces `08_CONTAINERS.md` on an LXC/Docker node that itself hosts machines; bare-metal and VMs always get it. The parent can sit at any depth. |
+| `validate.sh [--quiet] [--machine <name>]...` | Structural validation: required files, `STATE.md` schema and enum validity, legacy leftovers, referential integrity of `parent`/`depends_on`/`provides_to`, a secret scan over every markdown file under `machines/`, task-log length, L1 context budget, and dangling documentation references. Exits 0 when there is no FAIL. |
+| `reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]` | Documentation-vs-reality drift detection over SSH, probing machines in parallel: `STATE.md` ip/status/os/parent/type against the live host, `08_CONTAINERS.md` against `pct`/`qm`, `docker ps` and the folders on disk, usage of every local filesystem, the systemd units named in `STATE.md`, and `TOOLS/` against the deployed copies. Read-only against remote machines; `--write` touches only `last_reconciled:` and `status:`. Exits 0 clean, 1 drift, 2 tool error. |
 | `rotate_tasklog.sh [--dry-run] [--machine <name>] [--keep <n>]` | Keeps the N most recent entries (default 5) in `vault/03_TASK_LOG.md` and **moves** older ones byte-for-byte into `vault/archive/<YYYY>-Q<N>.md`. Verifies byte integrity and restores from backup if it fails. Idempotent. |
 | `setup_tuneladora_control.sh` / `setup_tuneladora_target.sh` | The two halves of SSH onboarding, described above. |
 
@@ -163,21 +193,20 @@ Defined in `.claude/commands/`, with the subagents they delegate to in `.claude/
 |---------|---------|
 | `/connect <machine>` | Orient on one machine: resolve its folder, read L1 only, print a briefing. Runs nothing remotely. |
 | `/task <machine> <description>` | The day-to-day loop: L1 read, plan, confirm if destructive, execute, verify, write the vault. |
+| `/fleet <group> <operation>` | The same operation on many machines: select, canary, waves, stop on failure, one report. |
 | `/add-machine <name>` | Drives `workflows/ADD_MACHINE.md`, stopping at each human handoff. |
 | `/add-container <name> --parent <p> --type lxc\|docker` | Drives `workflows/ADD_CONTAINER.md`. |
 | `/audit [machine]` | Runs validate + reconcile through the read-only `drift-auditor` and proposes fixes without applying them. |
 
 Two `PreToolUse` hooks are active: one blocks `ssh root@`, the other blocks writing a live
-secret into `machines/**` (`SPEC.md §5`). A `Stop` hook validates the repository at the
-end of a session.
+secret into `machines/**` (`SPEC.md §5`). A `Stop` hook validates changed
+machine records at the end of each turn.
 
 ## Reading cost
 
-The agent reads by tier, never the whole folder — `SPEC.md §3`. L1 (`STATE.md`,
-`CLAUDE.md`, the parent's `STATE.md`) is always read and budgeted at ~4 KB. L2 is for
-service/config work, L3 is investigation by `grep` only. Reading one machine's whole
-vault cost ~19k tokens before a single command ran; that is the problem the tiering
-exists to solve.
+The agent reads by tier, never the whole folder (`SPEC.md §3`). Finding a machine is a query,
+not a read; L1 is one `tools/fleet.sh brief` call, with a 6 KB budget for the machine's own
+files; L2 is for service and config work; L3 is investigation by `grep` only.
 
 ## License
 

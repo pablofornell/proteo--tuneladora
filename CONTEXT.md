@@ -14,7 +14,11 @@ Structure is specified in [`SPEC.md`](SPEC.md); operating behaviour in
 - **Saved SSH access is autonomous.** Configured aliases use dedicated keys
   directly without password/keyring prompts or repeated connection approval.
   Failed connections are diagnosed and recorded; machine reachability is verified.
-- **Reading is tiered.** L1 (`STATE.md` + machine `CLAUDE.md`, under ~4 KB) before every
+- **Cost scales with the task, not the fleet.** Questions about many machines are answered
+  by `tools/fleet.sh`, not by reading records or launching an agent per machine.
+- **Nothing is written for one site.** Workflows and tools take names, IDs and commands from
+  the records; what is particular to a product or a site lives in that machine's `CLAUDE.md`.
+- **Reading is tiered.** L1 (`STATE.md` + machine `CLAUDE.md`, under 6 KB) before every
   action; L2 only when the task touches a service, config or package; L3 only by `grep`,
   for investigation. Context cost scales with the task, not with the machine's history.
 - **`STATE.md` is true.** Identity, network, topology and dependencies match the live

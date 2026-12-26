@@ -31,22 +31,22 @@ only mandatory read besides the root `CLAUDE.md` and the machine's own `CLAUDE.m
 (§3). It replaces the legacy per-machine `HIERARCHY` descriptor, which is **deleted**
 repo-wide — no machine keeps one.
 
-**Target size: under 2 KB.** If it grows past that, the excess belongs in a vault note,
-not here.
+**Keep it small: it shares the 6 KB L1 budget with the machine's `CLAUDE.md` (§3).** What
+does not fit belongs in a vault note, not here.
 
 ### 1.1 Schema
 
-YAML frontmatter, then a short body. All frontmatter keys are required; use `null`
-where a value does not apply.
+YAML frontmatter, then a short body. Every key below is required; use `null` where a
+value does not apply. Optional keys are in §1.4.
 
 ```yaml
 ---
 machine: hef-net
 type: lxc                      # bare-metal | vm | lxc | docker
 parent: hef-proxmox            # null for root nodes
-container_id: 106              # LXC VMID, Docker container name, else null
+container_id: 106              # guest ID on the parent, Docker container name, else null
 connection: proxyjump          # direct | proxyjump | docker-exec
-ssh_alias: hef-net             # null if not reachable yet
+ssh_alias: hef-net             # null if not reachable yet, and always for docker-exec
 ip: 192.168.0.10
 ip_assignment: static          # static | dhcp | none
 status: running                # running | stopped | unknown
@@ -73,6 +73,30 @@ last_reconciled: 2026-09-12
 
 ### 1.2 Field rules
 
+- **`type` says where a node sits and who controls its lifecycle, not what it does.**
+  What it does goes in `tags` (§1.4) and `CONTEXT.md`. The four values cover a data
+  centre without a new one per product:
+
+  | `type` | Use it for | Lifecycle driven from |
+  |--------|------------|-----------------------|
+  | `bare-metal` | Any physical root node: server, NAS, switch, firewall, appliance | the device itself |
+  | `vm` | A virtual machine on any hypervisor. With `parent: null`, one whose hypervisor is not managed here (VPS, cloud) | the parent, or the provider |
+  | `lxc` | A system container: own init, own SSH daemon | the parent |
+  | `docker` | An application container managed as a machine in its own right (rare, see below) | the parent |
+
+  How a parent lists, enters and restarts its guests (`pct`, `qm`, `virsh`, `docker`, …)
+  is recorded in **that parent's** `CLAUDE.md`, so no workflow has to know every product.
+- **A Docker container belongs to the machine that runs the Docker engine**, never to the
+  hypervisor underneath. Proxmox hosts VMs and LXCs; Docker runs inside one of them, so the
+  chain is `hypervisor → lxc → containers`. By default those containers are **services of
+  that LXC** (or VM, or host): rows in its `08_CONTAINERS.md` and `02_SERVICES.md`, with no
+  folder of their own. Give one a `docker` folder, under the engine's machine, only when it
+  needs its own rules, log and history.
+- **Names are unique across the whole fleet**, not just under one parent: the name is the
+  folder, the SSH alias and the key every reference uses. Guest IDs are the opposite:
+  unique only per hypervisor, so never look a guest up by ID without its parent.
+- **`connection: docker-exec`** means there is no SSH endpoint. `ssh_alias` is `null` and
+  commands go through the parent: `ssh <parent> "sudo -n docker exec <container_id> sh -c '<cmd>'"`.
 - **No `children` field.** The child list is derived from the directory tree
   (`<machine>/VMs/*/`, `<machine>/CTs/LXC/*/`, `<machine>/CTs/Docker/*/`) and is never
   hand-maintained. A hand-written child list was the single worst source of drift found
@@ -80,12 +104,13 @@ last_reconciled: 2026-09-12
 - `depends_on` / `provides_to` describe **service-level** relationships only — what this
   machine needs from another to function, and what it serves to another. They are not a
   restatement of the parent/child tree. `parent` already carries containment.
-- `container_id` is the LXC VMID (integer), the Docker container name (string), or
-  `null` for bare-metal and VMs addressed by name.
+- `container_id` is the guest's ID on its parent (a VMID, for a VM or an LXC), the Docker
+  container name, or `null` for root nodes.
 - `ip_assignment: none` is for machines with no IP of their own (e.g. a Docker container
   on the host network).
-- `last_reconciled` is the date the frontmatter was last checked against the live
-  machine. Update it whenever you verify, not whenever you edit.
+- `last_reconciled` is the date the **whole** frontmatter was last checked against the live
+  machine: by `tools/reconcile.sh --write`, or by hand where the probe cannot run. An
+  ordinary task does not move it. `null` means never.
 - `backups.last_verified` means a restore or snapshot listing was actually observed —
   not that a job is configured. `configured: true` with a stale `last_verified` is a
   legitimate and useful state.
@@ -95,12 +120,30 @@ last_reconciled: 2026-09-12
 Three short sections, in this order:
 
 - `## Services` — compact table, columns `Service | Port | Unit | Status`. One line per
-  service. Detail goes to `02_SERVICES.md`.
+  service. Detail goes to `02_SERVICES.md`. `reconcile.sh` reads it: a Unit cell that
+  starts with a code span names systemd system units (`` `a`, `b` `` is two), `compose`
+  means a container, and any other prose is ignored. The **first word** of Status is the
+  documented state; `stopped`, `disabled`, `inactive` or `retired` expect the unit to be
+  down, `unknown` skips it, anything else expects it active.
 - `## Open Issues` — dated bullets (`- 2026-09-12: ...`), or the single word `none`.
   Remove a bullet when the issue is closed; the history stays in the task log.
 - `## Read Next` — pointers telling the agent which vault notes matter for which kind of
   task, e.g. "DNS or proxy work → `02_SERVICES.md`, `04_NOTES.md`". This is what keeps
   L2/L3 reads targeted (§3).
+
+### 1.4 Optional keys
+
+For addressing a fleet by group instead of by name. Add them, right before
+`last_reconciled`, when there is something to group:
+
+```yaml
+site: bcn-1                    # one physical or provider location
+tags: [prod, database]         # role, environment, criticality, owner: anything you select by
+```
+
+Both hold lowercase slugs. `tools/fleet.sh list --site bcn-1 --tag prod` selects on them.
+Reuse an existing tag before inventing one (`tools/fleet.sh list` shows them), and put
+nothing in a tag that another key already says.
 
 ---
 
@@ -125,18 +168,12 @@ archive/YYYY-QN.md        # rotated-out task log entries (§4)
 No other numbered files. A machine that hosts nothing omits `08_`; `09_` is created only
 when there is something to put in it. Every other file is mandatory.
 
-### 2.1 Why the renumbering
+### 2.1 Fixed numbers
 
-Numbering used to be assigned positionally, per machine, as files were added. Two
-collisions resulted, both live in the repo at audit time:
-
-- `06_BACKUPS.md` vs `06_CONTAINERS.md` — `hef-docker` carried **both** at number 06.
-- `07_UPDATES.md` vs `07_TROUBLESHOOTING.md` — `hef-proxmox` has the latter and neither
-  of the former.
-
-Numbers are now fixed by name, globally, whether or not the file exists on a given
-machine. `06_CONTAINERS.md` → `08_CONTAINERS.md`, `07_TROUBLESHOOTING.md` →
-`09_TROUBLESHOOTING.md`. A number is never reused for a different note.
+Numbers are fixed by name, globally, whether or not the file exists on a given machine,
+and never reused for a different note. (They were once assigned positionally, which gave
+two machines different notes under the same number.) `validate.sh` fails the two retired
+names, `06_CONTAINERS.md` and `07_TROUBLESHOOTING.md`.
 
 ### 2.2 Contents
 
@@ -150,7 +187,7 @@ machine. `06_CONTAINERS.md` → `08_CONTAINERS.md`, `07_TROUBLESHOOTING.md` →
 | `05_SECURITY.md` | SSH access policy, keys, user accounts, firewall posture. |
 | `06_BACKUPS.md` | Backup jobs, destinations, schedules, last verified restore. |
 | `07_UPDATES.md` | Auto-update mechanism, coverage, schedule, reboot policy. |
-| `08_CONTAINERS.md` | Inventory of hosted VMs/containers and their machine folders. |
+| `08_CONTAINERS.md` | Inventory of hosted VMs/containers and their machine folders; on a Docker host, every container, with or without a folder. |
 | `09_TROUBLESHOOTING.md` | Known failure modes, diagnosis steps, fixes. |
 | `archive/YYYY-QN.md` | Task log entries rotated out of `03_TASK_LOG.md`. |
 
@@ -158,20 +195,33 @@ machine. `06_CONTAINERS.md` → `08_CONTAINERS.md`, `07_TROUBLESHOOTING.md` →
 
 ## §3 — Tiered reading
 
-The core efficiency rule. Reading "the machine's context files and vault" before acting
-cost roughly 77 KB / 19k tokens on `hef-net` — 38 % of it task-log history that had no
-bearing on the task. Read by tier instead.
+The core efficiency rule: context cost scales with the task, not with a machine's history
+or the size of the fleet. Reading one machine's whole folder costs ~19k tokens, over a
+third of it task-log history with no bearing on the task.
+
+### L0 — which machine? Query, do not read
+
+When the task names a group, a role or a symptom instead of a machine, ask
+`tools/fleet.sh list` with selectors. Never open `STATE.md` files one by one to find out,
+and never read `machines/00_FLEET.md` whole: it is a generated report for people and
+Obsidian, and it grows with the fleet.
 
 ### L1 — always, before any action on a machine
 
-- root `CLAUDE.md`
-- `<machine>/STATE.md`
-- `<machine>/CLAUDE.md`
-- for a child node (`type` vm / lxc / docker), also `<parent>/STATE.md`
+One call prints all of it:
 
-**Budget: L1 stays under ~4 KB per machine.** If it does not, the machine's `STATE.md`
-or `CLAUDE.md` is carrying content that belongs in a vault note. Fix the file; do not
-raise the budget.
+```bash
+tools/fleet.sh brief <machine>
+```
+
+- root `CLAUDE.md` (already loaded in a session; not printed)
+- `<machine>/STATE.md` and `<machine>/CLAUDE.md`
+- for a guest, a digest of the parent: alias, status, open issues. Read the parent's full
+  `STATE.md` only when the task touches lifecycle, storage or networking.
+
+**Budget: `STATE.md` + `CLAUDE.md` stay under 6 KB per machine**, enforced as a WARN by
+`validate.sh`. Over it, the machine is carrying content that belongs in a vault note. Fix
+the file; do not raise the budget.
 
 ### L2 — when the task touches a service, a config file, or a package
 
@@ -216,6 +266,10 @@ use it instead of guessing.
 
 All seven fields are present in every entry. Newest entry at the top of the file.
 `**Verification:**` is not optional — an entry without evidence is a claim, not a log.
+
+Add entries with `tools/log_entry.sh --machine <name>` (entry on stdin). It rejects a
+malformed entry or one holding a secret, inserts it at the top, rotates (§4.2) and
+serialises concurrent writers. Do not edit the log by hand.
 
 ### 4.2 Rotation
 
@@ -289,14 +343,10 @@ whatever language they are in. Conversation with the operator follows the operat
 ## §7 — Obsidian
 
 **One vault, rooted at `machines/`.** Not one per machine. Exactly one `.obsidian/`
-directory exists in the repo, at `machines/.obsidian/`; per-machine `.obsidian/`
-directories are removed. (At audit time 1 of 8 machines had one — the per-machine model
-was never actually in use.)
+directory exists, at `machines/.obsidian/`.
 
-**Cross-machine links are encouraged.** The former "each machine's vault is independent
-— no cross-machine links" rule is **revoked**: it forbade linking exactly the
-dependencies the content already described in prose, which is how `STATE.md`'s
-`depends_on` / `provides_to` (§1.2) drifted from reality.
+**Cross-machine links are encouraged**: a dependency described in prose should also be a
+link.
 
 Links are **path-qualified**, relative to the vault root at `machines/`:
 
@@ -305,7 +355,7 @@ Links are **path-qualified**, relative to the vault root at `machines/`:
 [[hef-proxmox/CTs/LXC/hef-net/STATE]]
 ```
 
-Bare `[[02_SERVICES]]` is ambiguous across eight machines and is not used, including
+Bare `[[02_SERVICES]]` is ambiguous across machines and is not used, including
 inside a machine's own vault.
 
 ---
@@ -313,9 +363,10 @@ inside a machine's own vault.
 ## §8 — Machine folder layout
 
 ```
-machines/
+machines/                           # its own git repo; the workflow repo ignores it
 ├── .obsidian/                      # the single vault config (§7)
-└── <host>/                         # bare-metal — root node
+├── 00_FLEET.md                     # generated by tools/fleet_index.sh
+└── <host>/                         # root node (bare-metal, or a vm with no parent)
     ├── STATE.md                    # §1 — mandatory
     ├── CLAUDE.md                   # machine-specific agent rules
     ├── CONTEXT.md                  # purpose, network role, quirks
@@ -324,11 +375,11 @@ machines/
     ├── vault/                      # §2
     │   ├── 00_INDEX.md … 09_TROUBLESHOOTING.md
     │   └── archive/YYYY-QN.md
-    ├── TOOLS/                      # machine-specific scripts and unit files
+    ├── TOOLS/                      # machine-specific scripts and unit files (§8.2)
     ├── VMs/<name>/                 # same layout, recursively
     └── CTs/
         ├── LXC/<name>/             # same layout, recursively
-        └── Docker/<name>/          # same layout, recursively
+        └── Docker/<name>/          # only under the machine running the engine (§1.2)
 ```
 
 A machine's folder path is derived from its `parent` and `type` in `STATE.md`; the tree
@@ -339,9 +390,27 @@ is the authority on containment (§1.2). Scaffold with
 
 Structure drifts. Reconcile when you touch a machine:
 
-1. `STATE.md` frontmatter against the live machine — bump `last_reconciled`.
-2. The parent's `08_CONTAINERS.md` after adding or removing any child.
+1. `STATE.md` frontmatter against the live machine (`tools/reconcile.sh --machine <name>`).
+2. The parent's `08_CONTAINERS.md` after adding, removing or moving any child. Its first
+   table is the inventory, and `reconcile.sh` finds the columns by header: `Name`, `Type`,
+   `ID` (or `VMID`), `IP`, `Status`, `Machine Folder`. The first word of Status is the state.
 3. `depends_on` / `provides_to` on **both** ends of a relationship you change.
-4. `03_TASK_LOG.md` length — rotate if over 5 entries (§4.2).
 
----
+**A guest that moves to another hypervisor** keeps its name and history: move its folder
+under the new parent, update `parent` and `container_id`, fix path-qualified links to it
+(`grep -rn '<old path>' machines --include='*.md'`, leaving the task log and archives as
+they are), and update both parents' `08_CONTAINERS.md`.
+
+### 8.2 `TOOLS/` and `DEPLOY.map`
+
+Files in `TOOLS/` are snapshots of what is deployed, and `reconcile.sh` compares the two by
+checksum. It finds the deployed copy by convention (`*.sh` in `/usr/local/bin`, units in
+`/etc/systemd/system`, `*.cron` in `/etc/cron.d`, …). For anything else, add
+`TOOLS/DEPLOY.map`, one line per file:
+
+```
+site.Caddyfile   /etc/caddy/sites/site.Caddyfile
+helper.py        -
+```
+
+`-` means the file is not deployed anywhere, for example a helper run from the workstation.

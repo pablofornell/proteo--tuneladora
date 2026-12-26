@@ -6,6 +6,13 @@ complements [`ADD_MACHINE.md`](ADD_MACHINE.md), which covers bare-metal hosts an
 Structure (file names, vault numbering, `STATE.md` schema) is defined by
 [`SPEC.md`](../SPEC.md). This document is procedure only.
 
+**First, does it need onboarding?** A hypervisor such as Proxmox hosts VMs and LXCs, not
+Docker containers: Docker runs *inside* one of them. Its containers are by default
+**services of that LXC**, recorded as rows in the LXC's `08_CONTAINERS.md` and
+`02_SERVICES.md`, and this workflow is not needed. Use the Docker path below only for a
+container that must have its own rules, log and history. Its parent is then the machine
+running the Docker engine.
+
 **Running this with an agent:** the driver is the
 `/add-container <name> --parent <parent> --type lxc|docker` slash command
 ([`.claude/commands/add-container.md`](../.claude/commands/add-container.md)). Execution
@@ -15,15 +22,17 @@ orchestration protocol; it is not restated here.
 
 **Prerequisites:**
 
-- The parent exists and is fully operational (SSH works, `tuneladora` configured). Hosts
-  live at `machines/<host>/`, VMs at `machines/<grandparent>/VMs/<host>/`.
-- LXC: the container already exists in Proxmox — verify with `pct list` on the parent.
+- The parent is a managed machine, at any depth in the tree, and is fully operational (SSH
+  works, `tuneladora` configured).
+- LXC: the container already exists — on Proxmox, verify with `sudo pct list` on the parent.
 - Docker: the container is already running — verify with `docker ps` on the parent.
 
 This workflow *onboards an existing container into the repo*; it does not create one.
 
-Read **L1 only** to start (`SPEC.md §3`): root `CLAUDE.md`, the parent's `STATE.md`, the
-parent's `CLAUDE.md`. Escalate to the parent's `02_SERVICES.md` / `04_NOTES.md` only if
+The LXC commands below are Proxmox's (`pct`). On another hypervisor, use the equivalents
+recorded in the parent's `CLAUDE.md` (`SPEC.md §1.2`); the phases do not change.
+
+Read **L1 only** to start: `tools/fleet.sh brief <parent>`. Escalate to the parent's `02_SERVICES.md` / `04_NOTES.md` only if
 the task touches one of its services.
 
 ---
@@ -31,33 +40,32 @@ the task touches one of its services.
 ## Phase A — Agent: scaffolding
 
 ```bash
-# LXC    → machines/<parent>/CTs/LXC/<name>/
+# LXC    → <parent folder>/CTs/LXC/<name>/
 bash tools/new_machine.sh <name> --type lxc --parent <parent>
 
-# Docker → machines/<parent>/CTs/Docker/<name>/
-bash tools/new_machine.sh <name> --type docker --parent <parent>
+# Docker → <engine's machine folder>/CTs/Docker/<name>/
+bash tools/new_machine.sh <name> --type docker --parent <machine running Docker>
 ```
 
 The script creates `STATE.md`, `CLAUDE.md`, `CONTEXT.md`, `REFERENCES.md`, the canonical
-vault (`00_INDEX.md` … `07_UPDATES.md`), `vault/archive/` and `TOOLS/`, and prints an
-`~/.ssh/config` snippet.
+vault (`00_INDEX.md` … `07_UPDATES.md`), `vault/archive/` and `TOOLS/`. For an LXC it
+prints an `~/.ssh/config` snippet; for Docker, the command that reaches it.
 
 **`08_CONTAINERS.md` and `--hosts-children`.** LXC and Docker nodes are treated as leaves
 by default, so they get no `vault/08_CONTAINERS.md`. A container that itself hosts child
 machines needs one — the real case in this repo is `hef-docker`, an LXC running a Docker
-engine whose containers are machines in their own right. For that, scaffold with:
+engine, with its containers inventoried there. For that, scaffold with:
 
 ```bash
 bash tools/new_machine.sh <name> --type lxc --parent <parent> --hosts-children
 ```
 
-`--hosts-children` is only a flag on `new_machine.sh`; if you discover later that a node
-hosts children, create `vault/08_CONTAINERS.md` by hand to the same shape.
+If you discover later that a node hosts children, retrofit the note with
+`bash tools/new_machine.sh <name> --containers-note`.
 `tools/validate.sh` reports a **FAIL** for any machine that has children in the tree but
 no `08_CONTAINERS.md`.
 
-**Do not add the SSH config snippet yet** — wait until Phase B confirms the real IP or
-container name.
+**Do not add the SSH config snippet yet** — wait until Phase B confirms the real IP.
 
 ---
 
@@ -68,9 +76,9 @@ All discovery runs **on the parent**. A child is never asked about its own lifec
 ### LXC
 
 ```bash
-ssh <parent> "pct list"
-ssh <parent> "pct exec <vmid> -- ip -4 addr show eth0 | grep inet"
-ssh <parent> "pct exec <vmid> -- systemctl is-active ssh"
+ssh <parent> "sudo pct list"
+ssh <parent> "sudo pct exec <vmid> -- ip -4 addr show eth0 | grep inet"
+ssh <parent> "sudo pct exec <vmid> -- systemctl is-active ssh"
 ```
 
 Record the **VMID** and the **container IP**. They go into `STATE.md` as `container_id`
@@ -120,24 +128,16 @@ the SSH daemon, and locks the password. Idempotent.
 **C3 — add the SSH config snippet (agent):** the Phase A snippet, reaching the container
 as `<name>` via `ProxyJump <parent>`. `STATE.md` records `connection: proxyjump`.
 
-### Docker — one operator handoff
+### Docker — nothing to configure
 
-Docker children use `ProxyCommand ssh <parent> docker exec -i <name> ...` — no SSH daemon
-and no credentials inside the container. `STATE.md` records `connection: docker-exec`.
-
-**C1 — verify shell access (operator):** add the Phase A snippet to `~/.ssh/config`, then
-
-```bash
-ssh <name> "whoami"
-```
-
-If the image has no `/bin/bash`, the ProxyCommand must fall back to `/bin/sh` — ask which
-shell exists rather than guessing.
-
-**C2 — check the toolchain (agent):**
+An application container runs no SSH daemon, so it gets no alias and no `~/.ssh/config`
+entry: `STATE.md` records `connection: docker-exec` and `ssh_alias: null`, and commands go
+through the parent. Once `container_id` is set, check access and the toolchain:
 
 ```bash
-ssh <name> "which bash python3 curl 2>/dev/null || true"
+tools/fleet.sh run --machine <name> -- 'whoami; which bash python3 curl'
+# the same thing by hand:
+ssh <parent> "sudo -n docker exec <container_id> sh -c 'whoami'"
 ```
 
 > Docker containers do **not** use the `tuneladora` user model: commands run as the
@@ -154,7 +154,7 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
    `last_reconciled`, plus `depends_on` / `provides_to` for real service relationships.
    `parent` already carries containment, so do not restate the tree in `depends_on`, and
    there is **no `children:` key** — `tools/validate.sh` fails the machine if one appears.
-   Write `## Services`, `## Open Issues` and `## Read Next`; keep the file under 2 KB.
+   Write `## Services`, `## Open Issues` and `## Read Next`; keep the file small (`SPEC.md §3`).
 
 2. **Populate `CONTEXT.md` and the vault** from discovery:
 
@@ -162,8 +162,8 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
    # LXC (standard SSH)
    ssh <name> "uname -a && cat /etc/os-release && df -h && free -h && ip -4 addr show scope global"
 
-   # Docker (via docker exec)
-   ssh <name> "uname -a 2>/dev/null; cat /etc/os-release 2>/dev/null; df -h 2>/dev/null"
+   # Docker (docker exec through the parent)
+   tools/fleet.sh run --machine <name> -- 'uname -a; cat /etc/os-release; df -h'
    ```
 
 3. **LXC only — harden SSH.** Discover the subnet from the operator's current network;
@@ -179,11 +179,12 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
    Test: `ssh -o ConnectTimeout=5 <name> "whoami"` → `tuneladora`. Re-run the `from=`
    step after any change of the operator's network.
 
-4. **Update the parent's `vault/08_CONTAINERS.md`** (renumbered from the old
-   `06_CONTAINERS.md`, `SPEC.md §2.1`) with a row for this child:
+4. **Update the parent's `vault/08_CONTAINERS.md`** with a row for this child, following the
+   table's own columns:
 
    ```markdown
-   | <name> | lxc | 101 | 192.168.0.x | ProxyJump | running | machines/<host>/CTs/LXC/<name> |
+   | Name | Type | ID | IP | Connection | Status | Machine Folder |
+   | <name> | lxc | 101 | 192.168.0.x | proxyjump | running | machines/<host>/CTs/LXC/<name> |
    ```
 
    That file belongs to the parent. The child never keeps a list of its siblings or of
@@ -193,8 +194,8 @@ ssh <name> "which bash python3 curl 2>/dev/null || true"
    fallback through the parent (`ssh <parent> "sudo pct exec <vmid> -- <cmd>"` for LXC),
    critical services, ports, restart-required quirks.
 
-6. **Log the setup** in **both** `03_TASK_LOG.md` files — the child's and the parent's
-   (`SPEC.md §4.1`, seven fields, `**Verification:**` included).
+6. **Log the setup** for **both** machines, the child and the parent, with
+   `tools/log_entry.sh --machine <name>` (`SPEC.md §4.1`, seven fields).
 
 Secrets: never write a live value into any file under `machines/` — record where it
 lives, `<redacted YYYY-MM-DD — live value: <location>>` (`SPEC.md §5`). A `PreToolUse`
@@ -206,7 +207,8 @@ hook enforces this.
 
 ```bash
 tools/validate.sh --machine <name>      # must be 0 FAIL
-tools/reconcile.sh --machine <name>     # drift between the record and the live container
+tools/reconcile.sh --machine <name> --write   # record vs. the live container
+tools/fleet_index.sh                    # refresh the generated fleet report
 ```
 
 `validate.sh` checks required files, `STATE.md` schema and enums, legacy leftovers
@@ -218,10 +220,9 @@ length and the L1 budget.
 hypervisor and the container actually report over SSH — including guests present in
 `pct` / `docker ps` but undocumented, and machine folders with no live counterpart. It
 never writes to a remote machine. `--offline` skips SSH entirely; `--json` is for cron or
-a hook; `--write` touches only `last_reconciled:` and `status:`.
-
-Run `tools/rotate_tasklog.sh --machine <name>` when the log exceeds 5 entries
-(`SPEC.md §4.2`); it moves entries verbatim into `vault/archive/<YYYY>-Q<N>.md`.
+a hook; `--write` touches only `last_reconciled:` and `status:`, and stamps the date only
+when the machine itself answered. For a Docker child, set `last_reconciled` by hand once
+you have checked its record.
 
 ---
 
@@ -230,7 +231,7 @@ Run `tools/rotate_tasklog.sh --machine <name>` when the log exceeds 5 entries
 | Type | `connection` | SSH config pattern | Notes |
 |------|--------------|--------------------|-------|
 | `lxc` | `proxyjump` | `ProxyJump <parent>` | Standard SSH through the parent as jump host |
-| `docker` | `docker-exec` | `ProxyCommand ssh <parent> docker exec -i <name> /bin/sh` | No SSH daemon inside the container |
+| `docker` | `docker-exec` | none; `docker exec` on the parent | No SSH daemon inside the container |
 
 ## Quick reference: which workflow
 
@@ -239,5 +240,5 @@ Run `tools/rotate_tasklog.sh --machine <name>` when the log exceeds 5 entries
 | Physical server / bare-metal | [`ADD_MACHINE.md`](ADD_MACHINE.md) |
 | VM (KVM/QEMU) | [`ADD_MACHINE.md`](ADD_MACHINE.md) |
 | LXC container | this file |
-| Docker container | this file |
+| Docker container | usually none: a row in its host's inventory. Otherwise this file |
 | NAS, router, appliance with a proprietary OS | [`ADD_NAS.md`](ADD_NAS.md) |

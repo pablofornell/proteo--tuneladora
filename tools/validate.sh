@@ -2,18 +2,19 @@
 # validate.sh — Structural validator for the Tuneladora machine vault.
 #
 # Usage:
-#   ./tools/validate.sh [--quiet] [--machine <name>]
+#   ./tools/validate.sh [--quiet] [--machine <name>]...
 #
 # Options:
 #   --quiet            Only print FAIL lines (plus the final summary).
-#   --machine <name>   Validate a single machine folder by name.
+#   --machine <name>   Validate only this machine folder (repeatable).
 #   -h, --help         Show this help.
 #
 # Checks performed per machine folder:
 #   1. Required files present (STATE.md, CLAUDE.md, CONTEXT.md, vault/00..07).
 #   2. No legacy files left behind (HIERARCHY.md, vault/06_CONTAINERS.md,
 #      vault/07_TROUBLESHOOTING.md).
-#   3. STATE.md frontmatter has every required key, in order, with valid enums.
+#   3. STATE.md frontmatter has every required key, in order, with valid enums;
+#      optional keys (site, tags) are well formed when present.
 #   4. Referential integrity: parent / depends_on / provides_to resolve to
 #      machine folders that actually exist in the tree.
 #   5. Secret scan over every *.md under machines/.
@@ -32,20 +33,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MACHINES_DIR="$REPO_ROOT/machines"
+# shellcheck source=tools/lib.sh
+source "$SCRIPT_DIR/lib.sh"
 
 # ── Parse arguments ────────────────────────────────────────────────────────────
 
 QUIET=0
-ONLY_MACHINE=""
+ONLY_MACHINES=()
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^# No external/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --quiet)   QUIET=1; shift ;;
-    --machine) ONLY_MACHINE="${2:-}"; [[ -n "$ONLY_MACHINE" ]] || { echo "Error: --machine needs a name" >&2; exit 2; }; shift 2 ;;
+    --machine) [[ -n "${2:-}" ]] || { echo "Error: --machine needs a name" >&2; exit 2; }; ONLY_MACHINES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -83,28 +86,25 @@ report() {
 rel() { printf '%s' "${1#"$REPO_ROOT"/}"; }
 
 # ── Machine discovery ──────────────────────────────────────────────────────────
-# A machine folder is any directory that contains STATE.md or a vault/ subdir.
-# Machine folders nest: machines/<host>/{VMs,CTs/LXC,CTs/Docker}/<name>/
+# discover_machines (tools/lib.sh) walks the tree; this indexes the result.
 
 MACHINE_DIRS=()
 declare -A NAME_TO_DIR=()
 declare -A DIR_IS_MACHINE=()
 
-discover_machines() {
-  local d
+index_machines() {
+  local d name
   while IFS= read -r d; do
     [[ -n "$d" ]] || continue
-    if [[ -f "$d/STATE.md" || -d "$d/vault" ]]; then
-      MACHINE_DIRS+=("$d")
-      DIR_IS_MACHINE["$d"]=1
-      local name; name="$(basename "$d")"
-      if [[ -n "${NAME_TO_DIR[$name]:-}" ]]; then
-        report FAIL "$(rel "$d")" "duplicate machine name '$name' (also at $(rel "${NAME_TO_DIR[$name]}"))"
-      else
-        NAME_TO_DIR["$name"]="$d"
-      fi
+    MACHINE_DIRS+=("$d")
+    DIR_IS_MACHINE["$d"]=1
+    name="${d##*/}"
+    if [[ -n "${NAME_TO_DIR[$name]:-}" ]]; then
+      report FAIL "$(rel "$d")" "duplicate machine name '$name' (also at $(rel "${NAME_TO_DIR[$name]}"))"
+    else
+      NAME_TO_DIR["$name"]="$d"
     fi
-  done < <(find "$MACHINES_DIR" -name '.git' -prune -o -name '.obsidian' -prune -o -mindepth 1 -type d -print | sort)
+  done < <(discover_machines)
 }
 
 # Children of a machine, derived from the directory tree (never hand-maintained).
@@ -144,15 +144,6 @@ detect_yq() {
   fi
 }
 
-# Print the raw frontmatter block (between the leading --- fences).
-fm_block() {
-  awk '
-    NR == 1 { if ($0 != "---") exit 0; infm = 1; next }
-    infm && $0 == "---" { exit 0 }
-    infm { print }
-  ' "$1"
-}
-
 # Print the top-level keys of the frontmatter, in document order.
 fm_keys() {
   local file="$1"
@@ -167,37 +158,10 @@ fm_keys() {
 }
 
 # Print the scalar value of a top-level frontmatter key ("" when absent).
-fm_scalar() {
-  local file="$1" key="$2"
-  fm_block "$file" | awk -v key="$key" '
-    index($0, key ":") == 1 {
-      v = substr($0, length(key) + 2)
-      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
-      gsub(/^"|"$/, "", v); gsub(/^'"'"'|'"'"'$/, "", v)
-      print v
-      exit
-    }
-  '
-}
+fm_scalar() { fm_get "$1" "$2"; }
 
-# Print every `machine:` value nested under a top-level list key.
-fm_list_machines() {
-  local file="$1" key="$2"
-  fm_block "$file" | awk -v key="$key" '
-    /^[A-Za-z_][A-Za-z0-9_]*:/ {
-      k = $0; sub(/:.*$/, "", k)
-      inblk = (k == key) ? 1 : 0
-      next
-    }
-    inblk && match($0, /machine:[ \t]*/) {
-      v = substr($0, RSTART + RLENGTH)
-      sub(/[ \t]*#.*$/, "", v)
-      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
-      gsub(/^"|"$/, "", v); gsub(/^'"'"'|'"'"'$/, "", v)
-      if (v != "" && v != "null") print v
-    }
-  '
-}
+# Print every machine named under a top-level list key.
+fm_list_machines() { fm_list "$1" "$2" | grep -vx null || true; }
 
 # Print the sub-keys nested under a top-level mapping key.
 fm_subkeys() {
@@ -369,6 +333,21 @@ check_state_frontmatter() {
     report FAIL "$(rel "$state")" "'children:' key is forbidden — the child list is derived from the directory tree"
   fi
 
+  local al; al="$(fm_scalar "$state" ssh_alias)"
+  is_placeholder "$al" || alias_ok "$al" ||
+    report FAIL "$(rel "$state")" "ssh_alias '$al' is not a plain Host alias from ~/.ssh/config"
+
+  # Optional keys (SPEC.md §1.4): selectors only match clean slugs.
+  local opt t
+  opt="$(fm_scalar "$state" site)"
+  if [[ -n "$opt" && "$opt" != null && ! "$opt" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    report FAIL "$(rel "$state")" "site '$opt' is not a lowercase slug"
+  fi
+  while IFS= read -r t; do
+    [[ -z "$t" || "$t" =~ ^[a-z0-9][a-z0-9-]*$ ]] || \
+      report FAIL "$(rel "$state")" "tag '$t' is not a lowercase slug"
+  done < <(fm_list "$state" tags)
+
   # last_reconciled sanity.
   local lr; lr="$(fm_scalar "$state" last_reconciled)"
   if is_placeholder "$lr"; then
@@ -416,7 +395,7 @@ check_references() {
   local state="$m/STATE.md"
   [[ -f "$state" ]] || return 0
 
-  local declared_parent tree_parent
+  local declared_parent tree_parent tree_type declared_type
   declared_parent="$(fm_scalar "$state" parent)"
   tree_parent="$(tree_parent_of "$m")"
 
@@ -432,6 +411,15 @@ check_references() {
     report FAIL "$(rel "$state")" "parent '$declared_parent' contradicts the tree (actual parent: '$tree_parent')"
   else
     report PASS "$(rel "$state")" "parent: $declared_parent (matches tree)"
+  fi
+
+  # type must agree with where the folder sits.
+  declared_type="$(fm_scalar "$state" type)"
+  IFS=$'\t' read -r _ tree_type < <(expected_parent_type "$m")
+  if [[ "$tree_type" == unknown ]]; then
+    report FAIL "$(rel "$m")" "folder is not in a canonical location (SPEC.md §8)"
+  elif [[ "$declared_type" != "$tree_type" ]] && ! { [[ "$tree_parent" == null ]] && root_type_ok "$declared_type"; }; then
+    report FAIL "$(rel "$state")" "type '$declared_type' contradicts the tree ('$tree_type')"
   fi
 
   local key ref unresolved
@@ -556,62 +544,47 @@ check_dangling_refs() {
   )
   [[ ${#files[@]} -gt 0 ]] || return 0
 
-  local self="$SCRIPT_DIR/validate.sh"
-  local line lineno text target dir resolved
+  # Files excluded from this check only (the secret scan still covers them):
+  #   * the validator itself, which names retired files on purpose;
+  #   * vault/03_TASK_LOG.md and vault/archive/*: append-only history (SPEC.md §4.3,
+  #     §6). A mention of a file that existed when the entry was written is correct
+  #     history, and nobody is allowed to act on a warning about it.
+  local kept=()
   for f in "${files[@]}"; do
-    [[ "$f" == "$self" ]] && continue   # the validator names these files on purpose
-    # vault/03_TASK_LOG.md and vault/archive/* are append-only historical record
-    # (SPEC.md §4.3, §6): entries are never deleted or reworded, so a mention of
-    # a file that existed when the entry was written is correct history, not a
-    # stale reference. Warning there would be noise nobody is allowed to act on.
-    # This exclusion is deliberate — it applies to this check only; the secret
-    # scan (check 5) still covers the task log and the archive in full.
-    [[ "$f" == */vault/03_TASK_LOG.md ]] && continue
-    [[ "$f" == */vault/archive/* ]] && continue
-    dir="$(dirname "$f")"
-
-    # Bare mentions of files that no longer exist at the repo root.
-    if grep -q 'REGISTRY\.md' "$f" 2>/dev/null && [[ ! -f "$REPO_ROOT/REGISTRY.md" ]]; then
-      report WARN "$(rel "$f")" "references REGISTRY.md, which no longer exists in the repo"
-    fi
-    if grep -q 'SPEC\.md' "$f" 2>/dev/null && [[ ! -f "$REPO_ROOT/SPEC.md" ]]; then
-      report WARN "$(rel "$f")" "references SPEC.md, which does not exist in the repo"
-    fi
-    if grep -q 'HIERARCHY\.md' "$f" 2>/dev/null; then
-      report WARN "$(rel "$f")" "references HIERARCHY.md, superseded by STATE.md"
-    fi
-
-    # Relative markdown links: [text](some/path.md)
-    while IFS= read -r line; do
-      [[ -n "$line" ]] || continue
-      lineno="${line%%:*}"
-      text="${line#*:}"
-      target="$text"
-      case "$target" in
-        http://*|https://*|mailto:*|'#'*) continue ;;
-      esac
-      target="${target%%#*}"
-      [[ -n "$target" ]] || continue
-      if [[ "$target" == /* ]]; then
-        resolved="$REPO_ROOT$target"
-      else
-        resolved="$dir/$target"
-      fi
-      if command -v realpath >/dev/null 2>&1; then
-        resolved="$(realpath -m "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      fi
-      if [[ ! -e "$resolved" ]]; then
-        report WARN "$(rel "$f"):$lineno" "dangling link to '$target'"
-      fi
-    done < <(grep -noE '\]\([^)]+\.md[^)]*\)' "$f" 2>/dev/null | sed -E 's/\]\(/:/; s/\)$//' | sed -E 's/^([0-9]+):[^:]*:?/\1:/' || true)
+    case "$f" in
+      "$SCRIPT_DIR/validate.sh"|*/vault/03_TASK_LOG.md|*/vault/archive/*) ;;
+      *) kept+=("$f") ;;
+    esac
   done
+  [[ ${#kept[@]} -gt 0 ]] || return 0
+
+  # Bare mentions of files that no longer exist.
+  if [[ ! -f "$REPO_ROOT/REGISTRY.md" ]]; then
+    while IFS= read -r f; do
+      report WARN "$(rel "$f")" "references REGISTRY.md, which no longer exists in the repo"
+    done < <(grep -lF 'REGISTRY.md' "${kept[@]}" || true)
+  fi
+  while IFS= read -r f; do
+    report WARN "$(rel "$f")" "references HIERARCHY.md, superseded by STATE.md"
+  done < <(grep -lF 'HIERARCHY.md' "${kept[@]}" || true)
+
+  # Relative markdown links: [text](some/path.md). -H/-n give file:line:](target).
+  local hit lineno target resolved
+  while IFS= read -r hit; do
+    f="${hit%%.md:*}.md"; [[ "$hit" == *.sh:* && "$f" != "${hit%%:*}" ]] && f="${hit%%:*}"
+    hit="${hit#"$f":}"; lineno="${hit%%:*}"
+    target="${hit#*:](}"; target="${target%)}"; target="${target%%#*}"
+    case "$target" in ""|http://*|https://*|mailto:*) continue ;; esac
+    if [[ "$target" == /* ]]; then resolved="$REPO_ROOT$target"; else resolved="${f%/*}/$target"; fi
+    [[ -e "$resolved" ]] || report WARN "$(rel "$f"):$lineno" "dangling link to '$target'"
+  done < <(grep -HnoE '\]\([^)]+\.md[^)]*\)' "${kept[@]}" 2>/dev/null || true)
   return 0
 }
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 detect_yq
-discover_machines
+index_machines
 
 if [[ ${#MACHINE_DIRS[@]} -eq 0 ]]; then
   echo "Error: no machine folders found under $(rel "$MACHINES_DIR")" >&2
@@ -619,15 +592,14 @@ if [[ ${#MACHINE_DIRS[@]} -eq 0 ]]; then
 fi
 
 TARGETS=()
-if [[ -n "$ONLY_MACHINE" ]]; then
-  if [[ -z "${NAME_TO_DIR[$ONLY_MACHINE]:-}" ]]; then
-    echo "Error: machine '$ONLY_MACHINE' not found under $(rel "$MACHINES_DIR")" >&2
+for MNAME in ${ONLY_MACHINES[@]+"${ONLY_MACHINES[@]}"}; do
+  if [[ -z "${NAME_TO_DIR[$MNAME]:-}" ]]; then
+    echo "Error: machine '$MNAME' not found under $(rel "$MACHINES_DIR")" >&2
     exit 2
   fi
-  TARGETS=("${NAME_TO_DIR[$ONLY_MACHINE]}")
-else
-  TARGETS=("${MACHINE_DIRS[@]}")
-fi
+  TARGETS+=("${NAME_TO_DIR[$MNAME]}")
+done
+[[ ${#TARGETS[@]} -gt 0 ]] || TARGETS=("${MACHINE_DIRS[@]}")
 
 if [[ $QUIET -eq 0 ]]; then
   echo "Tuneladora validator — ${#TARGETS[@]} machine(s), yq: $([[ $YQ_OK -eq 1 ]] && echo yes || echo 'no (awk fallback)')"
@@ -645,19 +617,19 @@ for MDIR in "${TARGETS[@]}"; do
   [[ $QUIET -eq 0 ]] && echo
 done
 
-# Repo-wide checks (scoped to the machine folder when --machine is used).
-SCAN_ROOT="$MACHINES_DIR"
-REF_ROOT="$REPO_ROOT"
-if [[ -n "$ONLY_MACHINE" ]]; then
-  SCAN_ROOT="${NAME_TO_DIR[$ONLY_MACHINE]}"
-  REF_ROOT="${NAME_TO_DIR[$ONLY_MACHINE]}"
+# Repo-wide checks (scoped to the machine folders when --machine is used).
+SCAN_ROOTS=("$MACHINES_DIR")
+REF_ROOTS=("$REPO_ROOT")
+if [[ ${#ONLY_MACHINES[@]} -gt 0 ]]; then
+  SCAN_ROOTS=("${TARGETS[@]}")
+  REF_ROOTS=("${TARGETS[@]}")
 fi
 
 [[ $QUIET -eq 0 ]] && echo "── secrets"
-check_secrets "$SCAN_ROOT"
+for R in "${SCAN_ROOTS[@]}"; do check_secrets "$R"; done
 [[ $QUIET -eq 0 ]] && echo
 [[ $QUIET -eq 0 ]] && echo "── documentation references"
-check_dangling_refs "$REF_ROOT"
+for R in "${REF_ROOTS[@]}"; do check_dangling_refs "$R"; done
 [[ $QUIET -eq 0 ]] && echo
 
 printf 'Summary: %d PASS, %d WARN, %d FAIL (%d machine(s) checked)\n' \

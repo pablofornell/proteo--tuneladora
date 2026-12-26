@@ -15,16 +15,21 @@
 #     directory tree, plus enum validity and depends_on/provides_to resolution.
 #   * vault/08_CONTAINERS.md against the hypervisor's pct/qm list and against
 #     the child machine folders on disk (undocumented guests, orphan folders).
-#   * Root filesystem usage against a threshold, and the systemd units named in
-#     STATE.md's `## Services` table.
+#   * Usage of every local filesystem against a threshold, and the systemd units
+#     named in STATE.md's `## Services` table against the state it documents.
+#   * Containers in the parent's inventory against `docker ps`.
 #   * TOOLS/ against the deployed copies. A repo TOOLS/ copy is NOT evidence of
 #     what is deployed: these are snapshots that nothing keeps in sync, and they
 #     drift silently in both directions. When they differ the tool says so and
 #     stops there — which copy is authoritative is a human judgement, and it is
-#     often the DEPLOYED one that is correct.
+#     often the DEPLOYED one that is correct. TOOLS/DEPLOY.map says where a file is
+#     deployed when the naming convention cannot (SPEC.md §8.2).
+#
+# Machines are probed in parallel, one SSH round trip each. A guest is also judged
+# from its parent's guest list, so a guest with no ssh_alias still gets a live status.
 #
 # Usage:
-#   tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write]
+#   tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]
 #
 # Exit codes:
 #   0  no drift
@@ -36,6 +41,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 MACHINES_DIR="$REPO_ROOT/machines"
+# shellcheck source=tools/lib.sh
+source "$SCRIPT_DIR/lib.sh"
 
 SSH_OPTS=(-o ConnectTimeout=8 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
 DISK_ALERT_PCT=85
@@ -45,6 +52,8 @@ ONLY_MACHINE=""
 OFFLINE=0
 JSON=0
 DO_WRITE=0
+JOBS=8
+PROBE_TIMEOUT=60
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 
@@ -60,8 +69,11 @@ Usage: tools/reconcile.sh [options]
                      parent 08_CONTAINERS.md vs child folders.
   --json             Machine-readable output (for a cron job or a hook).
   --write            Update ONLY `last_reconciled:` and `status:` in STATE.md,
-                     and only for machines whose sole finding is a status drift.
-                     Everything else stays a human/agent decision.
+                     and only for machines confirmed live in this run whose sole
+                     drift, if any, is the status. Everything else stays a
+                     human/agent decision.
+  --jobs <n>         Concurrent probes (default 8; guests share their parent as
+                     jump host, and sshd refuses bursts above ~10).
   -h, --help         This help.
 
 Exit: 0 clean, 1 drift/alerts, 2 tool error.
@@ -74,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --offline) OFFLINE=1; shift ;;
     --json)    JSON=1; shift ;;
     --write)   DO_WRITE=1; shift ;;
+    --jobs)    [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a positive integer"; JOBS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -113,7 +126,11 @@ note_blocking() {
   BLOCKING_FINDINGS["$machine"]=1
 }
 
+# A parent probed only to judge a selected guest must not add findings of its own,
+# so a finding counts when it is about a selected machine or came from probing one.
+PROBING=""
 report() {
+  selected "$2" || { [[ -n "$PROBING" ]] && selected "$PROBING"; } || return 0
   add_finding "$@"
   note_blocking "$1" "$2" "$3"
 }
@@ -126,127 +143,58 @@ json_escape() {
 # STATE.md parsing
 # ---------------------------------------------------------------------------
 
-# Print the YAML frontmatter block of a file (without the --- fences).
-fm_block() {
-  awk '
-    NR == 1 && $0 == "---" { inside = 1; next }
-    inside && $0 == "---" { exit }
-    inside { print }
-  ' "$1"
-}
-
-# fm_get <state.md> <key>  -> scalar value, quotes and whitespace trimmed.
-fm_get() {
-  fm_block "$1" | awk -v k="$2" '
-    {
-      if (substr($0, 1, 1) == " " || substr($0, 1, 1) == "\t") next
-      i = index($0, ":")
-      if (i == 0) next
-      key = substr($0, 1, i - 1)
-      if (key != k) next
-      v = substr($0, i + 1)
-      gsub(/^[ \t]+|[ \t]+$/, "", v)
-      gsub(/^"|"$/, "", v)
-      gsub(/^'\''|'\''$/, "", v)
-      print v
-      exit
-    }
-  '
-}
-
-# fm_has_key <state.md> <key> -> 0 if the top-level key exists
-fm_has_key() {
-  fm_block "$1" | grep -qE "^$2:"
-}
-
-# fm_list <state.md> <key> -> one machine name per line.
-# Handles the three shapes these files use:
-#   k: []            /  k: [a, b]
-#   k:\n  - a        (plain scalar items)
-#   k:\n  - machine: a\n    role: ...\n    detail: ...   (mapping items)
-# For mapping items only the `machine:` (or `name:`) key is taken; the item's other
-# attributes are attributes, not references, and must not be resolved as machines.
-fm_list() {
-  fm_block "$1" | awk -v k="$2" '
-    BEGIN { inlist = 0 }
-    {
-      line = $0
-      if (substr(line, 1, 1) != " " && substr(line, 1, 1) != "\t") {
-        i = index(line, ":")
-        if (i > 0 && substr(line, 1, i - 1) == k) {
-          v = substr(line, i + 1)
-          gsub(/^[ \t]+|[ \t]+$/, "", v)
-          if (v ~ /^\[.*\]$/) {
-            gsub(/^\[|\]$/, "", v)
-            n = split(v, parts, ",")
-            for (j = 1; j <= n; j++) {
-              p = parts[j]
-              gsub(/^[ \t"'\'']+|[ \t"'\'']+$/, "", p)
-              if (p != "") print p
-            }
-            exit
-          }
-          if (v == "") { inlist = 1; next }
-          print v; exit
-        } else if (inlist) { exit }
-        next
-      }
-      if (inlist) {
-        # Only a line carrying the "-" starts an item. Indented lines without one
-        # are attributes of the current item (role:, detail:, ...) — skip them.
-        if (line !~ /^[ \t]*-[ \t]*/) next
-        v = line
-        sub(/^[ \t]*-[ \t]*/, "", v)
-        gsub(/[ \t]+$/, "", v)
-        if (v ~ /^[A-Za-z_][A-Za-z0-9_-]*[ \t]*:/) {
-          mk = v
-          sub(/[ \t]*:.*$/, "", mk)
-          if (mk != "machine" && mk != "name") next
-          sub(/^[^:]*:[ \t]*/, "", v)
-        }
-        gsub(/^[ \t"'\'']+|[ \t"'\'']+$/, "", v)
-        if (v != "") print v
-      }
-    }
-  ' | grep -v '^$' || true
-}
-
-# Systemd units named in the `## Services` table of STATE.md.
+# Systemd units named in the `## Services` table of STATE.md, with the state the
+# table documents: "<unit> <TAB> active|inactive|unknown", one line per unit.
+#
+# A Unit cell counts when it STARTS with a code span (every span in it is a unit:
+# `a`, `b`) or is one bare word. Prose cells ("user unit `x`", "flatpak `y`") and
+# `compose` are not systemd system units; containers are checked against
+# 08_CONTAINERS.md instead.
 state_units() {
   awk '
-    BEGIN { in_services = 0; col = 0 }
-    /^##[ \t]/ {
-      in_services = ($0 ~ /^##[ \t]+Services[ \t]*$/) ? 1 : 0
-      col = 0
-      next
-    }
-    !in_services { next }
-    substr($0, 1, 1) != "|" { next }
+    function trim(v) { gsub(/^[ \t*]+|[ \t*]+$/, "", v); return v }
+    /^##[ \t]/ { on = ($0 ~ /^##[ \t]+Services[ \t]*$/); cu = 0; next }
+    !on || substr($0, 1, 1) != "|" { next }
     {
-      n = split($0, cells, "|")
-      if (col == 0) {
+      n = split($0, c, "|")
+      if (!cu) {
         for (i = 2; i < n; i++) {
-          c = cells[i]
-          gsub(/^[ \t]+|[ \t]+$/, "", c)
-          lc = tolower(c)
-          if (lc == "unit" || lc == "systemd unit" || lc == "systemd") { col = i; break }
+          h = tolower(trim(c[i]))
+          if (h == "unit" || h == "systemd unit" || h == "systemd") cu = i
+          if (h == "status" || h == "state") cs = i
         }
-        if (col == 0) col = -1   # no Unit column in this table
+        if (!cu) cu = -1
         next
       }
-      if (col < 0) next
-      if ($0 ~ /^\|[ \t]*-+/) next            # separator row
-      if (col >= n) next
-      c = cells[col]
-      gsub(/^[ \t]+|[ \t]+$/, "", c)
-      gsub(/^`|`$/, "", c)
-      gsub(/^\*+|\*+$/, "", c)
-      lc = tolower(c)
-      if (c == "" || c == "-" || c == "—" || lc == "(tbd)" || lc == "tbd" || lc == "n/a" || lc == "none") next
-      if (c !~ /^[A-Za-z0-9@._:+-]+$/) next
-      print c
+      if (cu < 0 || $0 ~ /^\|[ \t]*:?-+/) next
+      cell = trim(c[cu])
+      want = tolower(trim(cs ? c[cs] : "")); sub(/[^a-z].*$/, "", want)
+      if (want ~ /^(stopped|disabled|inactive|retired|removed|finished|masked|failed)$/) want = "inactive"
+      else if (want ~ /^(unknown|none|not)$/) want = "unknown"
+      else want = "active"
+      if (cell ~ /^`/) { k = split(cell, part, "`"); first = 2; step = 2 }
+      else             { k = 1; part[1] = cell; first = 1; step = 1 }
+      for (i = first; i <= k; i += step) {
+        u = part[i]
+        if (u !~ /^[A-Za-z0-9@._:+-]+$/ || u !~ /[A-Za-z]/) continue
+        if (tolower(u) ~ /^(compose|container|tbd|n\/a|none)$/) continue
+        if (!(u in seen)) { seen[u] = 1; print u "\t" want }
+      }
     }
   ' "$1"
+}
+
+# Do two OS strings describe the same release? True when either one's words all
+# appear in the other, so "Proxmox VE 9.2 (Debian GNU/Linux 13 trixie)" matches a
+# host reporting "Debian GNU/Linux 13 (trixie)", while 12 against 13 does not.
+same_os() {
+  awk -v a="$1" -v b="$2" '
+    function norm(s) { s = tolower(s); gsub(/gnu\/linux/, "", s); gsub(/[^a-z0-9.]+/, " ", s); gsub(/^ +| +$/, "", s); return s }
+    function within(x, y,   n, i, w) { n = split(x, w, " "); for (i = 1; i <= n; i++) if (index(" " y " ", " " w[i] " ") == 0) return 0; return n > 0 }
+    BEGIN {
+      a = norm(a); b = norm(b)
+      exit !(index(a, b) || index(b, a) || within(a, b) || within(b, a))
+    }'
 }
 
 # ---------------------------------------------------------------------------
@@ -259,20 +207,23 @@ containers_file() {
   fi
 }
 
-# Emits: name <TAB> type <TAB> vmid <TAB> ip <TAB> status <TAB> machine_folder
+# Emits: name, type, vmid, ip, status, machine_folder joined with US (0x1f), because
+# `read` would collapse the empty fields of a tab-separated row.
 containers_rows() {
   awk '
     BEGIN { col = 0 }
-    substr($0, 1, 1) != "|" { next }
+    # Only the first table with a name column is the inventory; later tables in the
+    # note (resources, per-container detail) are not.
+    substr($0, 1, 1) != "|" { if (col) done = 1; next }
     {
       n = split($0, c, "|")
       for (i = 1; i <= n; i++) gsub(/^[ \t]+|[ \t]+$/, "", c[i])
       if (col == 0) {
         for (i = 2; i < n; i++) {
           lc = tolower(c[i])
-          if (lc == "name") cn = i
+          if (lc == "name" || lc == "child" || lc == "guest" || lc == "container") cn = i
           else if (lc == "type") ct = i
-          else if (lc == "vmid" || lc == "id") cv = i
+          else if (lc == "vmid" || lc == "id" || lc == "container_id") cv = i
           else if (lc == "ip") ci = i
           else if (lc == "status") cs = i
           else if (lc ~ /machine folder/ || lc == "folder") cf = i
@@ -280,48 +231,15 @@ containers_rows() {
         if (cn > 0) col = 1
         next
       }
+      if (done) next
       if ($0 ~ /^\|[ \t]*-+/) next
       name = (cn ? c[cn] : "")
-      gsub(/\*+/, "", name)
-      if (name == "" || tolower(name) == "name") next
-      printf "%s\t%s\t%s\t%s\t%s\t%s\n", name, (ct ? c[ct] : ""), (cv ? c[cv] : ""), \
+      gsub(/[*`]+/, "", name)
+      if (name == "" || name == "(none yet)" || tolower(name) == "name") next
+      printf "%s\037%s\037%s\037%s\037%s\037%s\n", name, (ct ? c[ct] : ""), (cv ? c[cv] : ""), \
         (ci ? c[ci] : ""), (cs ? c[cs] : ""), (cf ? c[cf] : "")
     }
   ' "$1"
-}
-
-# ---------------------------------------------------------------------------
-# Machine discovery: a machine folder has a STATE.md or a vault/ directory.
-# Topology is DERIVED FROM THE TREE — STATE.md has no `children` key.
-# ---------------------------------------------------------------------------
-discover_machines() {
-  find "$MACHINES_DIR" \
-    \( -name '.git' -o -name 'vault' -o -name 'TOOLS' -o -name 'archive' -o -name '.obsidian' \) -prune -o \
-    -type d -print |
-  while IFS= read -r d; do
-    [[ "$d" == "$MACHINES_DIR" ]] && continue
-    local_base="$(basename -- "$d")"
-    case "$local_base" in VMs|CTs|LXC|Docker) continue ;; esac
-    if [[ -f "$d/STATE.md" || -d "$d/vault" ]]; then
-      printf '%s\n' "$d"
-    fi
-  done | sort
-}
-
-# expected_parent_type <machine_dir> -> "<parent>\t<type>"
-expected_parent_type() {
-  local rel parent_path parent type
-  rel="${1#"$MACHINES_DIR"/}"
-  parent_path="$(dirname -- "$rel")"
-  case "$parent_path" in
-    .)                 parent="null";                              type="bare-metal" ;;
-    */VMs|VMs)         parent="$(basename -- "$(dirname -- "$parent_path")")"; type="vm" ;;
-    */CTs/LXC|CTs/LXC) parent="$(basename -- "${parent_path%/CTs/LXC}")";      type="lxc" ;;
-    */CTs/Docker|CTs/Docker) parent="$(basename -- "${parent_path%/CTs/Docker}")"; type="docker" ;;
-    *)                 parent="UNKNOWN";                           type="unknown" ;;
-  esac
-  [[ "$parent" == "." ]] && parent="null"
-  printf '%s\t%s\n' "$parent" "$type"
 }
 
 # ---------------------------------------------------------------------------
@@ -332,9 +250,16 @@ expected_parent_type() {
 # deployed paths; the remote side picks the first one that actually exists.
 # An unrecognised basename yields NO candidates and is reported UNMAPPED rather
 # than guessed at — a wrong guess would produce a false DRIFT.
+#
+# TOOLS/DEPLOY.map overrides the convention, one "<file> <deployed path>" per line;
+# a path of "-" means the file is not deployed anywhere (a workstation-side helper).
 # ---------------------------------------------------------------------------
 tool_candidates() {
-  local base="$1" stem
+  local base="$1" map="$2/DEPLOY.map" stem mapped
+  if [[ -f "$map" ]]; then
+    mapped="$(awk -v b="$base" '$1 == b { sub(/^[^ \t]+[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$map")"
+    [[ -z "$mapped" ]] || { printf '%s\n' "$mapped"; return 0; }
+  fi
   case "$base" in
     *.sh)
       printf '/usr/local/bin/%s\n' "$base"
@@ -368,7 +293,7 @@ tool_files() {
   find "$dir" -maxdepth 1 -type f -print |
     while IFS= read -r f; do
       case "$(basename -- "$f")" in
-        .gitkeep|README*.md|README*.MD) continue ;;
+        .gitkeep|DEPLOY.map|README*.md|README*.MD) continue ;;
       esac
       printf '%s\n' "$f"
     done | sort
@@ -387,8 +312,11 @@ remote_probe() {
   for u in "$@"; do args="$args $(printf '%q' "$u")"; done
   # shellcheck disable=SC2029  # $args is printf %q-quoted above: expanding it
   # client-side is exactly what we want.
-  ssh "${SSH_OPTS[@]}" "$alias" "bash -s --$args" <<'REMOTE' 2>/dev/null
+  timeout "$PROBE_TIMEOUT" ssh "${SSH_OPTS[@]}" "$alias" "sh -s --$args" <<'REMOTE' 2>/dev/null
 set -u
+# A non-login shell often lacks the sbin directories, where hypervisor tools live;
+# without them `command -v pct` fails and every guest check would silently vanish.
+PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 p() { printf '%s\t%s\n' "$1" "$2"; }
 
 # Positional args: <n_units> <unit>... then the tool specs.
@@ -410,39 +338,39 @@ if [ -r /etc/os-release ]; then
 fi
 p OS "${pretty:-unknown}"
 p KERNEL "$(uname -r 2>/dev/null || echo unknown)"
-p IP "$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2}' | head -1)"
+ip -4 addr show scope global 2>/dev/null | awk '/inet /{print "IP\t" $2}'
 
-dl=$(df -h / --output=pcent,avail 2>/dev/null | tail -1)
-p DISK_PCENT "$(printf '%s' "$dl" | awk '{gsub(/%/,"",$1); print $1}')"
-p DISK_AVAIL "$(printf '%s' "$dl" | awk '{print $2}')"
+# Local filesystems only (-l): a hung network mount must not hang the probe.
+{ df -Plh 2>/dev/null || df -Ph / 2>/dev/null; } |
+  awk 'NR > 1 && $1 !~ /^(tmpfs|devtmpfs|overlay|udev|none|shm|efivarfs|\/dev\/loop.*)$/ && !seen[$1]++ {
+         pc = $5; sub(/%/, "", pc); m = $6; for (i = 7; i <= NF; i++) m = m " " $i; print "DISK\t" pc "\t" $4 "\t" m }'
 
+# Hypervisor guests. To support another hypervisor, add a block that prints the same
+# two records: GUEST <kind> <id> <status> <name>, then GUESTS_OK <kind> once the
+# listing succeeded. Without GUESTS_OK no guest is ever judged missing.
 if command -v pct >/dev/null 2>&1; then
-  p HAS_PCT yes
-  sudo -n pct list 2>/dev/null | tail -n +2 | while read -r vmid status rest; do
-    name=$(printf '%s' "$rest" | awk '{print $NF}')
-    printf 'PCT\t%s\t%s\t%s\n' "$vmid" "$status" "$name"
-  done
-  sudo -n qm list 2>/dev/null | tail -n +2 | while read -r vmid name status rest; do
-    printf 'QM\t%s\t%s\t%s\n' "$vmid" "$status" "$name"
-  done
-else
-  p HAS_PCT no
+  if l=$(sudo -n pct list 2>/dev/null); then
+    printf '%s\n' "$l" | awk 'NR > 1 { print "GUEST\tlxc\t" $1 "\t" $2 "\t" $NF }'
+    p GUESTS_OK lxc
+  else p LIST_FAILED "pct list"; fi
+  if l=$(sudo -n qm list 2>/dev/null); then
+    printf '%s\n' "$l" | awk 'NR > 1 { print "GUEST\tvm\t" $1 "\t" $3 "\t" $2 }'
+    p GUESTS_OK vm
+  else p LIST_FAILED "qm list"; fi
 fi
 
 if command -v docker >/dev/null 2>&1; then
-  p HAS_DOCKER yes
-  if ! docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null |
-       while IFS='|' read -r n i s; do printf 'DOCKER\t%s\t%s\t%s\n' "$n" "$i" "$s"; done |
-       grep -q .; then
-    sudo -n docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null |
-      while IFS='|' read -r n i s; do printf 'DOCKER\t%s\t%s\t%s\n' "$n" "$i" "$s"; done
-  fi
-else
-  p HAS_DOCKER no
+  if l=$(docker ps --format '{{.Names}}' 2>/dev/null) || l=$(sudo -n docker ps --format '{{.Names}}' 2>/dev/null); then
+    p DOCKER_OK yes
+    printf '%s\n' "$l" | awk 'NF { print "DOCKER\t" $1 }'
+  else p LIST_FAILED "docker ps"; fi
 fi
 
 for unit in $units; do
   st=$(systemctl is-active "$unit" 2>/dev/null || true)
+  if [ "$st" != active ] && [ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" = not-found ]; then
+    st=not-found
+  fi
   printf 'SVC\t%s\t%s\n' "$unit" "${st:-unknown}"
 done
 
@@ -513,12 +441,6 @@ if [[ -n "$ONLY_MACHINE" && -z "${KNOWN[$ONLY_MACHINE]:-}" ]]; then
   die "no machine folder named '$ONLY_MACHINE' under machines/"
 fi
 
-is_null() {
-  local v
-  v="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
-  [[ -z "$v" || "$v" == "null" || "$v" == "none" || "$v" == "~" || "$v" == "unknown" || "$v" == "-" ]]
-}
-
 # ---------------------------------------------------------------------------
 # PASS 1 — vault-internal consistency (always runs, also in --offline)
 # ---------------------------------------------------------------------------
@@ -554,7 +476,8 @@ for name in "${MACHINES[@]}"; do
     bare-metal|vm|lxc|docker) ;;
     *) report DRIFT "$name" "type" "$doc_type" "bare-metal|vm|lxc|docker" "invalid type value" ;;
   esac
-  if [[ "$exp_type" != "unknown" && -n "$doc_type" && "$doc_type" != "$exp_type" ]]; then
+  if [[ "$exp_type" != "unknown" && -n "$doc_type" && "$doc_type" != "$exp_type" ]] &&
+     ! { [[ "$exp_parent" == null ]] && root_type_ok "$doc_type"; }; then
     report DRIFT "$name" "type" "$doc_type" "$exp_type" "directory tree says $exp_type"
   fi
   [[ "$exp_type" == "unknown" ]] && \
@@ -572,9 +495,9 @@ for name in "${MACHINES[@]}"; do
   esac
 
   # container_id must exist for guests and be absent for bare metal
-  if [[ "$exp_type" == "vm" || "$exp_type" == "lxc" ]]; then
+  if [[ "$exp_type" == "vm" || "$exp_type" == "lxc" || "$exp_type" == "docker" ]]; then
     is_null "${M_CID[$name]}" && \
-      report WARN "$name" "container_id" "<vmid>" "null" "a $exp_type guest needs its VMID to be managed from the parent"
+      report WARN "$name" "container_id" "<id>" "null" "a $exp_type guest needs its ID to be managed from the parent"
   fi
 
   # topology is derived; a children key would be a second source of truth
@@ -629,7 +552,7 @@ for name in "${MACHINES[@]}"; do
         report DRIFT "$name" "08_CONTAINERS.md" "vault/08_CONTAINERS.md" "vault/06_CONTAINERS.md" "not yet renumbered to the canonical name"
       fi
       documented_folders=()
-      while IFS=$'\t' read -r _ _ _ _ c_status c_folder; do
+      while IFS=$'\x1f' read -r _ _ _ _ c_status c_folder; do
         [[ -z "$c_folder" || "$c_folder" == "—" || "$c_folder" == "-" ]] && continue
         fb="$(basename -- "$c_folder")"
         documented_folders+=("$fb")
@@ -640,7 +563,8 @@ for name in "${MACHINES[@]}"; do
         fi
         # inventory status vs the guest's own STATE.md
         if [[ -n "${M_STATE[$fb]:-}" && -n "$c_status" ]]; then
-          cs="$(printf '%s' "$c_status" | tr '[:upper:]' '[:lower:]')"
+          # First word only: "stopped (observed 2026-12-07)" documents "stopped".
+          cs="${c_status,,}"; cs="${cs#"${cs%%[a-z]*}"}"; cs="${cs%%[^a-z]*}"
           gs="${M_STATUS[$fb]}"
           if [[ -n "$gs" && "$cs" != "$gs" ]]; then
             report DRIFT "$name" "08_CONTAINERS.md:$fb.status" "$cs" "$gs" "inventory disagrees with $fb/STATE.md"
@@ -666,54 +590,122 @@ done
 PROBE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/reconcile.XXXXXX")"
 trap 'rm -rf -- "$PROBE_TMP"' EXIT
 
+# Which machines to contact: the selected ones, plus the parent of each selected
+# guest, because only the parent can say whether a guest exists and is running.
+# CONFIRMED: "full" when the machine itself answered the probe, "status" when only its
+# parent's listing vouches for it.
+declare -A PROBE_WANTED=() CONFIRMED=()
+for name in "${MACHINES[@]}"; do
+  selected "$name" || continue
+  PROBE_WANTED["$name"]=1
+  p="${M_PARENT[$name]:-}"
+  is_null "$p" || [[ -z "${KNOWN[$p]:-}" ]] || PROBE_WANTED["$p"]=1
+done
+
+# TOOLS/ specs: "<basename>|<candidate>|<candidate>..."; no candidates means the file
+# cannot be mapped, which is reported locally without bothering the remote host.
+tool_specs_for() {
+  local dir="$1/TOOLS" tf tb spec c
+  local -a cands
+  while IFS= read -r tf; do
+    [[ -n "$tf" ]] || continue
+    tb="$(basename -- "$tf")"
+    mapfile -t cands < <(tool_candidates "$tb" "$dir")
+    [[ "${cands[*]:-}" != "-" ]] || continue
+    spec="$tb"
+    for c in ${cands[@]+"${cands[@]}"}; do spec="$spec|$c"; done
+    printf '%s\n' "$spec"
+  done < <(tool_files "$dir")
+}
+
+# Runs in the background: writes $PROBE_TMP/<name>.probe and .rc, reports nothing.
+probe_one() {
+  local name="$1" rc=0 u up
+  local -a units=() specs=() args=()
+  while IFS=$'\t' read -r u _; do units+=("$u"); done < <(state_units "${M_STATE[$name]}")
+  mapfile -t specs < <(tool_specs_for "${M_DIR[$name]}" | grep -F '|' || true)
+  # Built by hand: "${arr[@]:-}" on an empty array yields one empty argument, which
+  # would shift the unit count out of alignment.
+  args=("${#units[@]}")
+  (( ${#units[@]} == 0 )) || args+=("${units[@]}")
+  (( ${#specs[@]} == 0 )) || args+=("${specs[@]}")
+  remote_probe "${M_ALIAS[$name]}" "${args[@]}" > "$PROBE_TMP/$name.probe" || rc=$?
+  if ! grep -q '^PROBE_END$' "$PROBE_TMP/$name.probe"; then
+    # Down; up without a POSIX shell (Windows, network gear), where `echo` still answers;
+    # or up with a shell and a probe that broke. Output is captured, not piped to grep -q,
+    # which could kill ssh early and read as a failure.
+    up="$(timeout 20 ssh -n "${SSH_OPTS[@]}" "${M_ALIAS[$name]}" "echo TUNELADORA_UP" 2>/dev/null || true)"
+    if [[ "$up" != *TUNELADORA_UP* ]]; then rc=down
+    else
+      up="$(timeout 20 ssh -n "${SSH_OPTS[@]}" "${M_ALIAS[$name]}" "sh -c 'echo TUNELADORA_SH'" 2>/dev/null || true)"
+      if [[ "$up" == *TUNELADORA_SH* ]]; then rc=broken; else rc=noshell; fi
+    fi
+  fi
+  printf '%s' "$rc" > "$PROBE_TMP/$name.rc"
+}
+
 if (( ! OFFLINE )); then
   for name in "${MACHINES[@]}"; do
-    selected "$name" || continue
+    [[ -n "${PROBE_WANTED[$name]:-}" && -n "${M_STATE[$name]:-}" ]] || continue
+    is_null "${M_ALIAS[$name]}" && continue
+    alias_ok "${M_ALIAS[$name]}" || continue
+    while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n || true; done
+    probe_one "$name" &
+  done
+  wait
+
+  for name in "${MACHINES[@]}"; do
+    [[ -n "${PROBE_WANTED[$name]:-}" ]] || continue
+    PROBING="$name"
     s="${M_STATE[$name]:-}"
     [[ -n "$s" ]] || continue
-    alias="${M_ALIAS[$name]}"
-    if is_null "$alias"; then
-      report WARN "$name" "ssh_alias" "<alias>" "null" "no ssh_alias in STATE.md; skipped live discovery"
+    if is_null "${M_ALIAS[$name]}"; then
+      # Not a finding for a container reached with `docker exec` on its parent.
+      [[ "$(fm_get "$s" connection)" == docker-exec ]] || \
+        report WARN "$name" "ssh_alias" "<alias>" "null" "no ssh_alias in STATE.md; judged from the parent only"
       continue
     fi
 
-    mapfile -t units < <(state_units "$s")
+    if ! alias_ok "${M_ALIAS[$name]}"; then
+      report DRIFT "$name" "ssh_alias" "${M_ALIAS[$name]}" "not a plain Host alias" "not contacted; use an alias from ~/.ssh/config"
+      continue
+    fi
 
-    # TOOLS/ specs: "<basename>|<candidate>|<candidate>..." (no candidates =>
-    # unmappable, reported locally without bothering the remote host).
-    tool_specs=()
-    declare -A LOCAL_SUM=()
-    while IFS= read -r tf; do
-      [[ -n "$tf" ]] || continue
-      tb="$(basename -- "$tf")"
-      mapfile -t cands < <(tool_candidates "$tb")
-      if (( ${#cands[@]} == 0 )); then
-        report UNMAPPED "$name" "TOOLS/$tb" "" \
-          "no known deployed location for this basename" \
-          "not compared; add a mapping in tool_candidates() if it is deployed somewhere"
+    declare -A LOCAL_SUM=() WANT_UNIT=()
+    while IFS= read -r spec; do
+      [[ -n "$spec" ]] || continue
+      tb="${spec%%|*}"
+      if [[ "$spec" != *"|"* ]]; then
+        report UNMAPPED "$name" "TOOLS/$tb" "" "no known deployed location for this basename" \
+          "not compared; add '$tb <path>' (or '$tb -' if it is not deployed) to TOOLS/DEPLOY.map"
         continue
       fi
-      LOCAL_SUM["$tb"]="$(sha256sum "$tf" | awk '{print $1}')"
-      spec="$tb"
-      for c in "${cands[@]}"; do spec="$spec|$c"; done
-      tool_specs+=("$spec")
-    done < <(tool_files "${M_DIR[$name]}/TOOLS")
-
-    # Build the arg vector by hand: "${arr[@]:-}" on an empty array yields one
-    # empty argument, which would shift the unit count out of alignment.
-    probe_args=("${#units[@]}")
-    (( ${#units[@]} > 0 )) && probe_args+=("${units[@]}")
-    (( ${#tool_specs[@]} > 0 )) && probe_args+=("${tool_specs[@]}")
+      LOCAL_SUM["$tb"]="$(sha256sum "${M_DIR[$name]}/TOOLS/$tb" | awk '{print $1}')"
+    done < <(tool_specs_for "${M_DIR[$name]}")
+    while IFS=$'\t' read -r unit want; do
+      [[ -z "$unit" ]] || WANT_UNIT["$unit"]="$want"
+    done < <(state_units "$s")
 
     out="$PROBE_TMP/$name.probe"
-    if ! remote_probe "$alias" "${probe_args[@]}" > "$out" || ! grep -q '^PROBE_END$' "$out"; then
-      if [[ "${M_STATUS[$name]}" == "running" ]]; then
-        report DRIFT "$name" "reachability" "running" "unreachable" "ssh to the documented alias failed"
-      else
-        report INFO "$name" "reachability" "${M_STATUS[$name]}" "unreachable" "consistent with the documented status"
-      fi
-      continue
-    fi
+    case "$(cat "$PROBE_TMP/$name.rc" 2>/dev/null || echo down)" in
+      0) ;;
+      noshell)
+        report WARN "$name" "probe" "sh" "reachable, no POSIX shell" "only reachability was checked; verify os, ip and services by hand"
+        [[ "${M_STATUS[$name]}" == "running" ]] || \
+          report DRIFT "$name" "status" "${M_STATUS[$name]}" "running" "machine answered over SSH"
+        continue ;;
+      broken)
+        report WARN "$name" "probe" "complete" "reachable, but the probe did not finish" "nothing was compared; re-run, then investigate"
+        continue ;;
+      *)
+        if [[ "${M_STATUS[$name]}" == "running" ]]; then
+          report DRIFT "$name" "reachability" "running" "unreachable" "ssh to the documented alias failed"
+        else
+          report INFO "$name" "reachability" "${M_STATUS[$name]}" "unreachable" "consistent with the documented status"
+        fi
+        continue ;;
+    esac
+    CONFIRMED["$name"]=full
 
     get() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' "$out"; }
 
@@ -721,15 +713,12 @@ if (( ! OFFLINE )); then
     [[ "${M_STATUS[$name]}" == "running" ]] || \
       report DRIFT "$name" "status" "${M_STATUS[$name]}" "running" "machine answered over SSH"
 
-    # ip
-    actual_ip="$(get IP)"; actual_ip="${actual_ip%%/*}"
+    # ip — any address the host holds may be the documented one (multi-homed hosts)
+    actual_ips="$(awk -F'\t' '$1 == "IP" { sub(/\/.*/, "", $2); print $2 }' "$out")"
     doc_ip="${M_IP[$name]}"; doc_ip="${doc_ip%%/*}"; doc_ip="${doc_ip%% *}"
-    if [[ -n "$actual_ip" ]]; then
-      if is_null "$doc_ip"; then
-        report DRIFT "$name" "ip" "null" "$actual_ip" "live IP is not documented"
-      elif [[ "$doc_ip" != "$actual_ip" ]]; then
-        report DRIFT "$name" "ip" "$doc_ip" "$actual_ip" ""
-      fi
+    if [[ -n "$actual_ips" ]] && ! grep -Fxq -- "$doc_ip" <<< "$actual_ips"; then
+      is_null "$doc_ip" && doc_ip=null
+      report DRIFT "$name" "ip" "$doc_ip" "$(head -4 <<< "$actual_ips" | paste -sd' ')" ""
     fi
 
     # os
@@ -739,39 +728,39 @@ if (( ! OFFLINE )); then
       if is_null "$doc_os"; then
         report DRIFT "$name" "os" "unknown" "$actual_os" ""
       else
-        lo_doc="$(printf '%s' "$doc_os" | tr '[:upper:]' '[:lower:]')"
-        lo_act="$(printf '%s' "$actual_os" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$lo_act" != *"$lo_doc"* && "$lo_doc" != *"$lo_act"* ]]; then
-          report DRIFT "$name" "os" "$doc_os" "$actual_os" ""
-        fi
+        same_os "$doc_os" "$actual_os" || report DRIFT "$name" "os" "$doc_os" "$actual_os" ""
       fi
     fi
 
     # hostname (informational: a rename is worth surfacing)
     actual_host="$(get HOSTNAME)"
-    if [[ -n "$actual_host" && "$actual_host" != "unknown" && "$actual_host" != "$name" ]]; then
+    if [[ -n "$actual_host" && "$actual_host" != "unknown" && "${actual_host%%.*}" != "$name" ]]; then
       report INFO "$name" "hostname" "$name" "$actual_host" "folder name and live hostname differ"
     fi
 
-    # disk threshold
-    pct="$(get DISK_PCENT)"
-    avail="$(get DISK_AVAIL)"
-    if [[ "$pct" =~ ^[0-9]+$ ]] && (( pct >= DISK_ALERT_PCT )); then
-      report ALERT "$name" "disk" "< ${DISK_ALERT_PCT}%" "${pct}% used" "root filesystem, ${avail} available"
-    fi
+    # disk threshold, per local filesystem
+    while IFS=$'\t' read -r _ pct avail mnt; do
+      [[ "$pct" =~ ^[0-9]+$ ]] || continue
+      (( pct < DISK_ALERT_PCT )) || report ALERT "$name" "disk" "< ${DISK_ALERT_PCT}%" "${pct}% used" "$mnt, ${avail} available"
+    done < <(grep '^DISK	' "$out" || true)
 
-    # services
+    # services, against the state the table documents
     while IFS=$'\t' read -r _ unit st; do
-      [[ -z "${unit:-}" ]] && continue
-      [[ "$st" == "active" ]] || \
-        report DRIFT "$name" "service:$unit" "active" "$st" "unit named in STATE.md ## Services"
+      [[ -n "${unit:-}" ]] || continue
+      want="${WANT_UNIT[$unit]:-active}"
+      if [[ "$st" == not-found ]]; then
+        [[ "$want" != active ]] || \
+          report DRIFT "$name" "service:$unit" "active" "no such system unit" "removed from the host, or misnamed in STATE.md ## Services"
+      elif [[ "$want" == active && "$st" != active ]] || [[ "$want" == inactive && "$st" == active ]]; then
+        report DRIFT "$name" "service:$unit" "$want" "$st" "unit named in STATE.md ## Services"
+      fi
     done < <(grep '^SVC	' "$out" || true)
 
     # ---- TOOLS/ vs deployed copies -------------------------------------------
     # Read-only comparison. The tool never copies in either direction and never
     # names a winner: on hef-proxmox the DEPLOYED copy is the correct one and the
     # repo snapshot is the dangerous one, which is the opposite of the intuition.
-    while IFS=$'	' read -r _ tname tpath tsum; do
+    while IFS=$'\x1f' read -r _ tname tpath tsum; do
       [[ -z "${tname:-}" ]] && continue
       lsum="${LOCAL_SUM[$tname]:-}"
       if [[ -z "$tpath" ]]; then
@@ -790,71 +779,95 @@ if (( ! OFFLINE )); then
           "repo copy differs from $tpath" \
           "deployed sha256:${tsum:0:12}; which copy is authoritative is a human decision"
       fi
-    done < <(grep '^TOOL	' "$out" || true)
+    done < <(grep '^TOOL	' "$out" | tr '\t' '\037' || true)
+
+    while IFS=$'\t' read -r _ what; do
+      report WARN "$name" "guest list" "$what" "failed" "guests of this kind were not checked"
+    done < <(grep '^LIST_FAILED	' "$out" || true)
 
     # ---- hypervisor guests ---------------------------------------------------
-    if [[ "$(get HAS_PCT)" == "yes" ]]; then
-      live_ids=""
-      while IFS=$'\t' read -r kind vmid st gname; do
-        [[ -z "${vmid:-}" ]] && continue
-        live_ids="$live_ids $vmid"
-        # A guest on the hypervisor with no machine folder is undocumented.
-        matched=""
-        for cand in "${MACHINES[@]}"; do
-          [[ "${M_CID[$cand]:-}" == "$vmid" ]] && { matched="$cand"; break; }
-        done
-        if [[ -z "$matched" ]]; then
-          for cand in "${MACHINES[@]}"; do
-            [[ "$cand" == "$gname" ]] && { matched="$cand"; break; }
-          done
-        fi
-        if [[ -z "$matched" ]]; then
-          report DRIFT "$name" "undocumented guest" "documented" "$kind $vmid ($gname) has no machine folder" "run tools/new_machine.sh or record it in 08_CONTAINERS.md"
-        elif [[ -n "${M_STATE[$matched]:-}" ]]; then
-          want="${M_STATUS[$matched]}"
-          got="$st"
-          [[ "$got" == "running" || "$got" == "stopped" ]] || got="unknown"
-          if [[ -n "$want" && "$want" != "$got" ]]; then
-            report DRIFT "$matched" "status" "$want" "$got" "from $kind list on $name"
-          fi
-        fi
-      done < <(grep -E '^(PCT|QM)	' "$out" || true)
-
-      # A machine folder whose guest is gone from the hypervisor is an orphan.
+    # IDs are only unique per hypervisor, so a guest is matched among THIS host's
+    # children. A name match under another parent means the guest was migrated.
+    declare -A LIVE_ID=()
+    while IFS=$'\t' read -r _ kind gid st gname; do
+      [[ -n "${gid:-}" ]] || continue
+      LIVE_ID["$kind:$gid"]=1
+      [[ "$st" == running || "$st" == stopped ]] || st=unknown
+      matched=""; moved=""
       for cand in "${MACHINES[@]}"; do
-        [[ "${M_PARENT[$cand]:-}" == "$name" ]] || continue
-        cid="${M_CID[$cand]:-}"
-        is_null "$cid" && continue
-        case " $live_ids " in
-          *" $cid "*) ;;
-          *) report DRIFT "$cand" "orphan folder" "VMID $cid on $name" "absent from pct/qm list" "the guest no longer exists on the hypervisor" ;;
-        esac
+        if [[ "${M_PARENT[$cand]:-}" == "$name" ]]; then
+          [[ "${M_CID[$cand]:-}" == "$gid" ]] && { matched="$cand"; break; }
+        elif [[ "$cand" == "$gname" && "${M_TYPE[$cand]:-}" == "$kind" ]]; then moved="$cand"; fi
       done
-    fi
+      if [[ -z "$matched" && "${M_PARENT[$gname]:-}" == "$name" ]] && is_null "${M_CID[$gname]:-}"; then matched="$gname"; fi
+      if [[ -n "$matched" ]]; then
+        : "${CONFIRMED["$matched"]:=status}"
+        [[ "${M_STATUS[$matched]:-}" == "$st" ]] || \
+          report DRIFT "$matched" "status" "${M_STATUS[$matched]:-}" "$st" "from the $kind list on $name"
+      elif [[ -n "$moved" ]]; then
+        report DRIFT "$moved" "parent" "${M_PARENT[$moved]}" "$name" "guest $kind $gid now runs here; move its folder under $name"
+      else
+        report DRIFT "$name" "undocumented guest" "documented" "$kind $gid ($gname) has no machine folder" "onboard it (workflows/), or stop it if nobody owns it"
+      fi
+    done < <(grep '^GUEST	' "$out" || true)
+
+    # A machine folder whose guest is gone from this host. Judged only for the kinds
+    # whose listing succeeded.
+    for cand in "${MACHINES[@]}"; do
+      [[ "${M_PARENT[$cand]:-}" == "$name" ]] || continue
+      cid="${M_CID[$cand]:-}"; kind="${M_TYPE[$cand]:-}"
+      is_null "$cid" && continue
+      grep -qx "GUESTS_OK	$kind" "$out" || continue
+      [[ -n "${LIVE_ID["$kind:$cid"]:-}" ]] || \
+        report DRIFT "$cand" "orphan folder" "$kind $cid on $name" "absent from the guest list" "removed, or migrated to another host"
+    done
 
     # ---- docker containers ---------------------------------------------------
-    if [[ "$(get HAS_DOCKER)" == "yes" ]]; then
-      live_names=""
-      while IFS=$'\t' read -r _ cname _ _; do
-        [[ -z "${cname:-}" ]] && continue
-        live_names="$live_names $cname"
-      done < <(grep '^DOCKER	' "$out" || true)
+    # Machines are matched by container_id. Containers that are not machines are held
+    # against the inventory in 08_CONTAINERS.md, when the host keeps one.
+    if [[ "$(get DOCKER_OK)" == "yes" ]]; then
+      declare -A LIVE_CT=() LISTED_CT=()
+      while IFS=$'\t' read -r _ cname; do LIVE_CT["$cname"]=1; done < <(grep '^DOCKER	' "$out" || true)
 
       for cand in "${MACHINES[@]}"; do
-        [[ "${M_PARENT[$cand]:-}" == "$name" ]] || continue
-        [[ "${M_TYPE[$cand]:-}" == "docker" ]] || continue
-        case " $live_names " in
-          *" $cand "*)
-            [[ "${M_STATUS[$cand]}" == "running" ]] || \
-              report DRIFT "$cand" "status" "${M_STATUS[$cand]}" "running" "container is up on $name"
-            ;;
-          *)
-            [[ "${M_STATUS[$cand]}" == "running" ]] && \
-              report DRIFT "$cand" "status" "running" "not in docker ps" "on $name"
-            ;;
-        esac
+        [[ "${M_PARENT[$cand]:-}" == "$name" && "${M_TYPE[$cand]:-}" == "docker" ]] || continue
+        cid="${M_CID[$cand]:-}"; is_null "$cid" && cid="$cand"
+        LISTED_CT["$cid"]=1; LISTED_CT["$cand"]=1
+        if [[ -n "${LIVE_CT[$cid]:-}" ]]; then st=running; else st=stopped; fi
+        : "${CONFIRMED["$cand"]:=status}"
+        [[ "${M_STATUS[$cand]}" == "$st" ]] || \
+          report DRIFT "$cand" "status" "${M_STATUS[$cand]}" "$st" "container $cid in docker ps on $name"
       done
+
+      cfile="$(containers_file "${M_DIR[$name]}/vault")"
+      if [[ -n "$cfile" ]]; then
+        while IFS=$'\x1f' read -r cname ctype _ _ cstatus _; do
+          [[ -n "$cname" && ! "${ctype,,}" =~ ^(vm|lxc)$ && -z "${LISTED_CT[$cname]:-}" ]] || continue
+          LISTED_CT["$cname"]=1
+          if [[ "${cstatus,,}" == running* && -z "${LIVE_CT[$cname]:-}" ]]; then
+            report DRIFT "$name" "container:$cname" "running" "not in docker ps" "inventory in 08_CONTAINERS.md"
+          fi
+        done < <(containers_rows "$cfile")
+        unlisted=""
+        while IFS= read -r cname; do
+          [[ -z "$cname" || -n "${LISTED_CT[$cname]:-}" ]] || unlisted="${unlisted:+$unlisted }$cname"
+        done < <(printf '%s\n' "${!LIVE_CT[@]}" | sort)
+        [[ -z "$unlisted" ]] || \
+          report WARN "$name" "undocumented containers" "listed in 08_CONTAINERS.md" "$unlisted" "running but absent from the inventory"
+      fi
+      unset LIVE_CT LISTED_CT
     fi
+    unset LIVE_ID LOCAL_SUM WANT_UNIT
+  done
+  PROBING=""
+
+  # Silence must mean "checked": a machine that depends on its parent's word and did not
+  # get it is reported, or an unreachable parent would read as a clean guest.
+  for name in "${MACHINES[@]}"; do
+    selected "$name" || continue
+    [[ -n "${M_STATE[$name]:-}" && -z "${CONFIRMED[$name]:-}" ]] || continue
+    is_null "${M_ALIAS[$name]}" || continue
+    report WARN "$name" "live state" "checked" "not checked" "its parent did not answer or could not list it"
   done
 fi
 
@@ -882,9 +895,17 @@ if (( DO_WRITE )); then
       printf 'SKIP-WRITE %s: --offline cannot confirm reality\n' "$name"
       continue
     fi
+    # last_reconciled claims the record was checked against the machine (SPEC.md §1.2),
+    # so it moves only after a full probe; a parent's listing proves the status alone.
+    if [[ -z "${CONFIRMED[$name]:-}" ]]; then
+      printf 'SKIP-WRITE %s: not confirmed live in this run\n' "$name"
+      continue
+    fi
     new_status="${NEW_STATUS[$name]:-${M_STATUS[$name]}}"
     tmp="$PROBE_TMP/$name.state"
-    awk -v today="$TODAY" -v st="$new_status" '
+    new_date="$TODAY"
+    [[ "${CONFIRMED[$name]}" == full ]] || new_date="$(fm_get "$s" last_reconciled)"
+    awk -v today="$new_date" -v st="$new_status" '
       BEGIN { fm = 0 }
       NR == 1 && $0 == "---" { fm = 1; print; next }
       fm == 1 && $0 == "---" { fm = 2; print; next }
@@ -893,10 +914,10 @@ if (( DO_WRITE )); then
       { print }
     ' "$s" > "$tmp"
     if cmp -s "$tmp" "$s"; then
-      printf 'WRITE %s: already current (%s, %s)\n' "$name" "$new_status" "$TODAY"
+      printf 'WRITE %s: already current (%s, %s)\n' "$name" "$new_status" "$new_date"
     else
       cp -- "$tmp" "$s"
-      printf 'WRITE %s: status=%s last_reconciled=%s\n' "$name" "$new_status" "$TODAY"
+      printf 'WRITE %s: status=%s last_reconciled=%s\n' "$name" "$new_status" "$new_date"
     fi
   done
 fi

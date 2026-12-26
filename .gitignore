@@ -1,6 +1,13 @@
+# This repo is the WORKFLOW only: `git status` / `git diff` here show nothing else.
+
+# Machine records. machines/ is a separate git repo with its own history:
+#   git -C machines status
+machines/
+
 # Credentials — never committed
 machines/**/.env_*
 
-machines/
-
+# Local tool caches and output
 .qwen/
+.playwright-cli/
+.firecrawl/

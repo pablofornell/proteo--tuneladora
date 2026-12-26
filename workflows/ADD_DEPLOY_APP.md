@@ -330,10 +330,9 @@ Then `git pull --ff-only` the project's working clone if it is clean.
 
 Per `CLAUDE.md` "Vault duty after every task", on **both** the CI host and the Docker host:
 
-1. Append a `03_TASK_LOG.md` entry per `SPEC.md §4.1` (all seven fields, **Verification**
-   included, newest first; keep the newest 5 and move older ones to `vault/archive/`).
-2. Docker host `STATE.md`: add the service (port, user, health) to `## Services`; bump
-   `last_reconciled`. Keep L1 under ~4 KB.
+1. Log it with `tools/log_entry.sh --machine <host>` (`SPEC.md §4.1`, all seven fields).
+2. Docker host `STATE.md`: add the service (port, user, health) to `## Services`, and the
+   container to `08_CONTAINERS.md`. Keep L1 under 6 KB (`SPEC.md §3`).
 3. `02_SERVICES.md` on both hosts: the app, its port, its conf paths, how it deploys
    (runner or poller), and the repo.
 4. `05_SECURITY.md` on the CI host: a runner now exists for this repo (private only). On the
