@@ -89,7 +89,7 @@ no folder.
 
 ### The other files
 
-- `02_SERVICES.md` — one row/section per service: what it is, how it is managed, ports,
+- `services/<name>.md` when it exists, else `02_SERVICES.md` — one per service (`SPEC.md §2.3`): what it is, how it is managed, ports,
   config path. Update the existing entry in place; add a new one only for a new service.
 - `04_NOTES.md` — quirks, uncertainty, anything unexpected. Append; do not prune.
 - `05_SECURITY.md` — access policy, key *fingerprints* and *locations*. Never key material.

@@ -11,7 +11,7 @@ The real shape of a parent machine and its children, as it exists in this repo:
 machines/
 ├── .obsidian/                          # the single vault config (SPEC.md §7)
 └── hef-proxmox/                        # bare-metal — root node
-    ├── STATE.md                        # identity, topology, services, open issues
+    ├── STATE.md                        # access, status, services, open issues
     ├── CLAUDE.md                       # machine-specific agent rules
     ├── CONTEXT.md                      # Proxmox VE, production hypervisor
     ├── REFERENCES.md
@@ -36,8 +36,8 @@ machines/
             └── hef-docker/             # + 08_CONTAINERS.md — it hosts Docker children
 ```
 
-The tree is the topology. `STATE.md` carries `parent:`; children are never listed in any
-frontmatter field (`SPEC.md §1.2`).
+The tree is the topology: no frontmatter field repeats a parent, a type or a child
+(`SPEC.md §1.2`).
 
 ## Scaffolding
 

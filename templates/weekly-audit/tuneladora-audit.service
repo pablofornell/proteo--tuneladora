@@ -1,0 +1,12 @@
+# TEMPLATE, not installed. See TODO.md, "Weekly drift check". User unit: ~/.config/systemd/user/
+[Unit]
+Description=Tuneladora weekly drift check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Documents/repos/proteo-tuneladora
+# Exit 1 means drift was found, which is a result and not a failure.
+SuccessExitStatus=1
+ExecStart=/bin/bash -c 'mkdir -p "%h/.local/state/tuneladora" && tools/reconcile.sh --json > "%h/.local/state/tuneladora/last.json"'

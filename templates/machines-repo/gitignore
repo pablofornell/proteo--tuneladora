@@ -1,0 +1,13 @@
+# Credentials — never committed, not even locally
+.env_*
+**/.env_*
+
+# Obsidian per-user workspace state
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+
+# Disk images (answer ISOs contain plaintext passwords)
+*.iso
+
+# Python bytecode
+__pycache__/

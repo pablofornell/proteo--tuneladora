@@ -16,6 +16,17 @@ Repository-level follow-ups only. **Per-machine issues do not live here.**
 
 ## Open, repo-level
 
+- **Weekly drift check: template ready, not installed.** `templates/weekly-audit/` has a
+  systemd user service and timer that run `tools/reconcile.sh --json` on Sundays at 10:00
+  and keep the result in `~/.local/state/tuneladora/last.json`. Before enabling it:
+  1. Write the notifier: compare with the previous run and send only **new** findings
+     through IRIS. Its client token lives outside the repo.
+  2. Decide which machines are expected to be off (Steam Deck, `avian`) so they stay quiet.
+  3. Copy both files to `~/.config/systemd/user/`, check the path in the service, then
+     `systemctl --user enable --now tuneladora-audit.timer`.
+- **Split the remaining oversized notes** as `hef-docker` and `hef-net` were on 2026-12-26
+  (`SPEC.md §2.3`). `tools/validate.sh` lists them; do each when next working there.
+
 - **Tuneladora needs a real secret-management system.** *(Operator decision, 2026-09-12 —
   build this.)* Today the arrangement is deliberate but minimal: the live value stays in
   the machine's own config file, the vault records only **where** it lives, and a
@@ -50,8 +61,4 @@ Repository-level follow-ups only. **Per-machine issues do not live here.**
 - **Machine `TOOLS/` directories are outside the language policy.** `SPEC.md §6` covers
   the markdown an agent reads to act; it says nothing about the scripts and unit files in
   `machines/**/TOOLS/`, whose comments and output are in mixed languages. Either extend
-  the policy to them or state explicitly that they are exempt. Related, and worse:
-  `tools/reconcile.sh` reports that a repo `TOOLS/` copy is **not** evidence of what is
-  deployed — those snapshots drift in both directions and nothing keeps them in sync.
-  `TOOLS/DEPLOY.map` (`SPEC.md §8.2`) now says where each file is deployed, not which wins.
-  Deciding which copy is authoritative is still an open question.
+  the policy to them or state explicitly that they are exempt.

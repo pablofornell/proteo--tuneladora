@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# tuneladora-hook: refuses to commit credentials into the machine records. Installed by
+# tools/init_machines.sh. It scans what is staged, not the working tree.
+set -uo pipefail
+top="$(git rev-parse --show-toplevel)"; bad=""
+staged="$(git diff --cached --name-only --diff-filter=ACMR | wc -l)"
+(( staged > 0 )) || exit 0
+tmp="$(mktemp -d)" || exit 1
+trap 'rm -rf -- "$tmp"' EXIT
+while IFS= read -r -d '' f; do
+  case "${f##*/}" in
+    .env.example|.env.sample) ;;
+    .env|.env.*|.env_*|*.iso|*.pem|id_rsa|id_ed25519|id_ecdsa) bad+="  $f: this kind of file is never committed"$'\n'; continue ;;
+  esac
+  mkdir -p "$tmp/$(dirname "$f")"
+  git show ":$f" > "$tmp/$f" 2>/dev/null || true   # a submodule has no content
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+hits="$(bash "$top/../tools/validate.sh" --scan "$tmp" 2>&1)"
+case $? in
+  0) ;;
+  1) bad+="$hits" ;;
+  *) bad+="  the secret scanner did not run, so nothing was checked: $hits" ;;
+esac
+[[ -n "${bad//[[:space:]]/}" ]] || exit 0
+printf 'COMMIT REFUSED: possible credentials in the machine records.\n%s\nRecord where the value lives instead (SPEC.md §5). If a line outside Markdown is harmless,\nend it with the comment: tuneladora: not-a-secret\n' "$bad" >&2
+exit 1

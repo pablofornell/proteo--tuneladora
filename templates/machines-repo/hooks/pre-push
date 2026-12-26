@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# tuneladora-hook: refuses to push the machine records anywhere the operator has not approved.
+url="$2"
+git config --get-all tuneladora.privateRemote | grep -Fxq -- "$url" && exit 0
+cat >&2 <<MSG
+PUSH REFUSED: these are private machine records and this remote is not approved.
+If it is private, approve it once and push again:
+  git -C machines config --add tuneladora.privateRemote '$url'
+MSG
+exit 1

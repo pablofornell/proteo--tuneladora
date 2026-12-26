@@ -32,7 +32,7 @@ machine_dir() {
 }
 
 # expected_parent_type <machine_dir> -> "<parent>\t<type>" as the tree dictates.
-# A root node reports bare-metal; a vm is legal there too (see root_type_ok).
+# A root node reports bare-metal; machine_type tells a VPS apart.
 expected_parent_type() {
   local rel="${1#"$MACHINES_DIR"/}" holder parent type
   holder="$(dirname -- "$rel")"
@@ -46,8 +46,16 @@ expected_parent_type() {
   printf '%s\t%s\n' "$parent" "$type"
 }
 
-# A root node is physical, or a VM whose hypervisor is not managed here (SPEC.md §1.2).
-root_type_ok() { [[ "$1" == bare-metal || "$1" == vm ]]; }
+# machine_type <dir> / machine_parent <dir> -> topology, read from the tree. The one thing
+# the tree cannot say is that a root node is a VM with no managed hypervisor (a VPS), which
+# its STATE.md records as `type: vm` (SPEC.md §1.2).
+machine_type() {
+  local parent type
+  IFS=$'\t' read -r parent type < <(expected_parent_type "$1")
+  if [[ "$parent" == null && -f "$1/STATE.md" && "$(fm_get "$1/STATE.md" type)" == vm ]]; then type=vm; fi
+  printf '%s\n' "$type"
+}
+machine_parent() { expected_parent_type "$1" | cut -f1; }
 
 # ---------------------------------------------------------------------------
 # STATE.md frontmatter
@@ -144,4 +152,111 @@ alias_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 # is_null <value> -> 0 for empty / null / none / unknown / a bare dash.
 is_null() {
   case "${1,,}" in ""|null|none|"~"|unknown|-|—) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------------------------------------------------------------------------
+# TOOLS/ — the repo copy is the authority, deployed with tools/deploy.sh (SPEC.md §8.2)
+# ---------------------------------------------------------------------------
+
+# map_field <TOOLS dir> <file> <n> -> column n of the file's DEPLOY.map line.
+#   <file> <deployed path or -> [<mode>] [<command to run after a deploy>...]
+map_field() {
+  [[ -f "$1/DEPLOY.map" ]] || return 0
+  awk -v b="$2" -v n="$3" '
+    $1 == b {
+      if (n < 4) { v = $n } else { v = $0; for (i = 1; i < 4; i++) sub(/^[ \t]*[^ \t]+[ \t]*/, "", v) }
+      sub(/[ \t\r]+$/, "", v); print v; exit
+    }' "$1/DEPLOY.map"
+}
+
+# tool_candidates <file, relative to TOOLS/> <TOOLS dir> -> the deployed path, or the
+# candidate paths by naming convention when DEPLOY.map does not name it. None for an
+# unrecognised name: a wrong guess would report a false drift.
+tool_candidates() {
+  local base="$1" stem mapped
+  mapped="$(map_field "$2" "$base" 2)"
+  [[ -z "$mapped" ]] || { printf '%s\n' "$mapped"; return 0; }
+  case "$base" in
+    *.sh)
+      printf '/usr/local/bin/%s\n' "$base"
+      ;;
+    *.service|*.timer|*.socket|*.path|*.mount|*.target)
+      printf '/etc/systemd/system/%s\n' "$base"
+      ;;
+    *.cron)
+      # run-parts and cron.d ignore filenames containing a dot, so the deployed
+      # name is the stem; the dotted name is tried second just in case.
+      stem="${base%.cron}"
+      printf '/etc/cron.d/%s\n/etc/cron.daily/%s\n/etc/cron.d/%s\n/etc/cron.daily/%s\n' \
+        "$stem" "$stem" "$base" "$base"
+      ;;
+    *.*)
+      # Unknown extension: no convention to resolve it against.
+      ;;
+    *)
+      # Extensionless: apt.conf.d fragments (50unattended-upgrades, 02periodic),
+      # cron fragments, or a plain script in /usr/local/bin.
+      printf '/etc/apt/apt.conf.d/%s\n/etc/cron.d/%s\n/etc/cron.daily/%s\n/usr/local/bin/%s\n' \
+        "$base" "$base" "$base" "$base"
+      ;;
+  esac
+}
+
+# tool_files <TOOLS dir> -> tracked payload, relative to it: every top-level file, plus
+# whatever DEPLOY.map names in a subfolder.
+tool_files() {
+  [[ -d "$1" ]] || return 0
+  {
+    find "$1" -maxdepth 1 -type f -printf '%f\n' | grep -vE '^(\.gitkeep|DEPLOY\.map|README.*\.(md|MD))$' || true
+    [[ ! -f "$1/DEPLOY.map" ]] || awk '$1 ~ /\// && $1 !~ /^#/ { print $1 }' "$1/DEPLOY.map"
+  } | sort -u
+}
+
+# tool_versions <absolute file> -> "<n> TAB <sha256> TAB <commit>", oldest first. A
+# version is a commit in the machines/ repo that changed the file at this path: nothing to
+# maintain. No --follow: it also follows copies, so a script copied from another machine
+# would inherit that machine's versions.
+tool_versions() {
+  local rel="${1#"$MACHINES_DIR"/}" commit blob n=0
+  while read -r commit blob; do
+    n=$((n + 1))
+    printf '%s\t%s\t%s\n' "$n" "$(git -C "$MACHINES_DIR" cat-file blob "$blob" | sha256sum | cut -d' ' -f1)" "$commit"
+  done < <(git -C "$MACHINES_DIR" log --format='C %h' --raw --no-abbrev -- "$rel" 2>/dev/null |
+             awk '$1 == "C" { c = $2 } /^:/ && $4 !~ /^0+$/ { print c, $4 }' | tac)
+}
+
+# tool_verdict <absolute file> <deployed sha256> -> how the deployed copy relates to the repo:
+#   "current vN" | "behind vK of vN" | "edited on the host" | "repo copy not committed"
+tool_verdict() {
+  local versions last lsha k
+  versions="$(tool_versions "$1")"
+  lsha="$(sha256sum "$1" | cut -d' ' -f1)"
+  last="$(tail -n 1 <<< "$versions")"
+  if [[ -z "$versions" || "$(cut -f2 <<< "$last")" != "$lsha" ]]; then echo "repo copy not committed"; return; fi
+  last="${last%%$'\t'*}"
+  k="$(awk -F'\t' -v s="$2" '$2 == s { v = $1 } END { print v }' <<< "$versions")"
+  if [[ "$2" == "$lsha" ]]; then echo "current v$last"
+  elif [[ -n "$k" ]]; then echo "behind v$k of v$last"
+  else echo "edited on the host"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Backups (SPEC.md §1.2)
+# ---------------------------------------------------------------------------
+BACKUP_MAX_AGE_DAYS=60
+
+# backup_attention <STATE.md> -> "0 TAB <reason>" when someone should look, else "1 TAB".
+backup_attention() {
+  local policy conf ver why=""
+  policy="$(fm_sub "$1" backups policy)"; conf="$(fm_sub "$1" backups configured)"; ver="$(fm_sub "$1" backups last_verified)"
+  if [[ "$conf" == true ]]; then
+    if [[ ! "$ver" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then why="configured, never verified"
+    elif [[ "$ver" < "$(date -d "-$BACKUP_MAX_AGE_DAYS days" +%F)" ]]; then why="last verified $ver, over $BACKUP_MAX_AGE_DAYS days ago"; fi
+  fi
+  case "$policy" in
+    required) [[ "$conf" == true ]] || why="required but not configured" ;;
+    none-by-design) ;;
+    *) why="nobody has decided whether it needs a backup${why:+; $why}" ;;
+  esac
+  printf '%s\t%s\n' "$([[ -n "$why" ]] && echo 0 || echo 1)" "$why"
 }

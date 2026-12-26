@@ -14,6 +14,7 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/tuneladora-test.XXXXXX")"
 trap 'rm -rf -- "$T"' EXIT
 mkdir -p "$T/repo/machines" "$T/bin" "$T/probe"
 cp -r "$SRC/tools" "$SRC/SPEC.md" "$T/repo/"
+cp -r "$SRC/templates" "$T/repo/"
 mkdir -p "$T/repo/.claude" && cp -r "$SRC/.claude/hooks" "$T/repo/.claude/"
 cd "$T/repo" || exit 1
 git init -q .
@@ -194,9 +195,9 @@ t_validate() {
 out="$(tools/validate.sh --quiet)"; rc "populated fleet validates" $? 0
 hook() { echo '{}' | CLAUDE_PROJECT_DIR="$PWD" bash .claude/hooks/validate-repo.sh; }
 [[ -z "$(hook)" ]] && ok || bad "hook is silent when clean"
-sleep 0.05; setk web2 type nonsense
-has "hook reports a new FAIL" "$(hook)" "invalid type"; has "hook keeps reporting it" "$(hook)" "invalid type"
-setk web2 type lxc; [[ -z "$(hook)" ]] && ok || bad "hook is silent once fixed"
+sleep 0.05; setk web2 connection nonsense
+has "hook reports a new FAIL" "$(hook)" "invalid connection"; has "hook keeps reporting it" "$(hook)" "invalid connection"
+setk web2 connection proxyjump; [[ -z "$(hook)" ]] && ok || bad "hook is silent once fixed"
 sleep 0.05; echo 'password = hunter2hunter2' > machines/00_FLEET.md; touch machines/vps/STATE.md
 has "hook sees a file outside any machine" "$(hook)" '00_FLEET.md'; rm machines/00_FLEET.md; hook >/dev/null
 sleep 0.05; mkdir "$T/gone"; mv machines/hv1/CTs/LXC/web1/STATE.md machines/hv1/CTs/LXC/web1/vault "$T/gone/"
@@ -204,12 +205,87 @@ has "hook sees references to a removed machine" "$(hook)" "unknown machine 'web1
 cp tools/lib.sh "$T/lib"; echo 'if (' >> tools/lib.sh; has "hook reports a crashed validator" "$(hook)" 'without a verdict'; cp "$T/lib" tools/lib.sh
 sleep 0.05; mv machines/hv1/CTs/LXC/web1/STATE.md "$T/s1"; has "hook sees a deleted STATE.md" "$(hook)" 'web1/STATE.md'; mv "$T/s1" machines/hv1/CTs/LXC/web1/STATE.md
 setk web1 site 'Bad Site'; has "malformed site" "$(tools/validate.sh --quiet)" "site 'Bad Site'"
-setk web1 site bcn; setk vps type lxc; has "type must match the tree" "$(tools/validate.sh --quiet)" "type 'lxc' contradicts"
-setk vps type vm; tools/fleet_index.sh --quiet && ok || bad "fleet index renders"
+setk web1 site bcn; setk vps type lxc; has "a root node may only say type: vm" "$(tools/validate.sh --quiet)" "vps/STATE.md 'type:' key is only legal"
+setk vps type vm; s1=machines/hv1/CTs/LXC/web1/STATE.md; sed -i 's/^container_id:/type: lxc\nparent: hv1\n&/' $s1
+out="$(tools/validate.sh --quiet)"; has "a guest may not restate its type" "$out" "web1/STATE.md 'type:' key"; has "nor its parent" "$out" "web1/STATE.md 'parent:' key"
+sed -i '/^type:/d; /^parent:/d' $s1; mkdir -p machines/hv1/vault/services
+head -c 13000 /dev/zero | tr '\0' x > machines/hv1/vault/services/big.md; out="$(tools/validate.sh --machine hv1)"
+has "an oversized service note warns" "$out" 'services/big.md 13000 B, over'; has "an unlisted service note warns" "$out" 'big.md not listed'; rm -r machines/hv1/vault/services
+git update-index --add --cacheinfo 100644,"$(git hash-object -w SPEC.md)",machines/oops; has "records tracked by the workflow repo fail" "$(tools/validate.sh --quiet)" 'tracked by the workflow repo'; git update-index --force-remove machines/oops; tools/fleet_index.sh --quiet && ok || bad "fleet index renders"
 
 }
 
-SECTIONS=(t_reconcile_guests t_reconcile_services t_reconcile_write t_fleet t_log t_validate)
+t_backups() {
+bk() { sed -i "s/^  policy:.*/  policy: $2/; s/^  configured:.*/  configured: $3/; s/^  last_verified:.*/  last_verified: $4/" "$(tools/fleet.sh path $1)/STATE.md"; }
+for m in hv2 web2 dock app win; do bk $m none-by-design false null; done
+bk hv1 required true "$(date +%F)"; bk web1 required true 2020-01-01; bk vps required false null
+out="$(tools/fleet.sh backups)"
+has "undecided or missing backups are counted" "$out" '^2 of 8 need attention'; has "a stale verification shows" "$out" 'web1 .*over 60 days'; has "a missing backup shows" "$out" 'vps .*required but not configured'
+has "attention comes first" "$(sed -n 2p <<< "$out")" 'web1|vps'
+out="$(tools/validate.sh)"; has "validate warns too" "$out" 'WARN.*vps/STATE.md backups: required'; hasnt "by design is silent" "$out" 'hv2/STATE.md backups'
+bk hv2 none-by-design true null; has "contradiction fails" "$(tools/validate.sh --quiet)" 'none-by-design but configured'
+}
+
+t_deploy() {
+# A machine whose "remote" shell is this one, so real files are written under $T/host.
+H="$T/host"; mkdir -p "$H"; export DEPLOY_BACKUP_DIR="$T/saved"
+printf '#!/usr/bin/env bash\nwhile [[ "$1" == -* ]]; do case "$1" in -o) shift 2 ;; *) shift ;; esac; done; shift; exec bash -c "$*"\n' > "$T/bin/ssh"
+printf '#!/usr/bin/env bash\n[[ "$1" != -n ]] || shift\n[[ "$1" != chown ]] || exit 0\nexec "$@"\n' > "$T/bin/sudo"; chmod +x "$T/bin/"*
+D=tools/deploy.sh; TD=machines/hv1/TOOLS; G="git -C machines -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null"
+mkdir -p $TD/sub; echo 'echo one' > $TD/sub/a.sh; printf 'sub/a.sh %s/a.sh 0750 touch %s/reloaded\n' "$H" "$H" > $TD/DEPLOY.map
+$D push hv1 sub/a.sh --yes >/dev/null 2>&1; rc "an uncommitted file is refused" $? 1
+$G add -A; $G commit -qm one
+$D push hv1 sub/a.sh >/dev/null; [[ ! -e $H/a.sh ]] && ok || bad "push without --yes changes nothing"
+out="$($D push hv1 sub/a.sh --yes 2>&1)"; rc "push" $? 0; has "push names the version" "$out" 'Deployed v1'
+[[ "$(stat -c %a $H/a.sh)" == 750 && -e $H/reloaded ]] && ok || bad "mode and reload command applied"
+has "status is current" "$($D status hv1)" 'sub/a.sh +current v1'
+# Like the real ssh, the stub must be able to eat stdin without ending the list early.
+sed -i 's/exec bash -c "$\*"/cat > "$T_IN"; bash -c "$*" < "$T_IN"/; 1a T_IN=$(mktemp)' "$T/bin/ssh"
+echo x > $TD/zz.conf; echo "zz.conf -" >> $TD/DEPLOY.map; out="$($D status hv1)"; has "status lists every file" "$out" 'zz.conf +not deployed'; rm $TD/zz.conf; sed -i '/^zz/d' $TD/DEPLOY.map
+echo 'echo two' > $TD/sub/a.sh; $G commit -qam two
+has "status knows it is behind" "$($D status hv1)" 'behind v1 of v2'
+$D push hv1 sub/a.sh --yes >/dev/null; [[ "$(cat $H/a.sh)" == 'echo two' ]] && ok || bad "second push"
+grep -rqx 'echo one' "$T/saved" && ok || bad "previous copy saved"
+echo 'echo host' > $H/a.sh; has "a host edit is recognised" "$($D status hv1)" 'edited on the host'
+$D push hv1 sub/a.sh --yes >/dev/null 2>&1; rc "a host edit is not overwritten" $? 1; [[ "$(cat $H/a.sh)" == 'echo host' ]] && ok || bad "host edit intact"
+echo 'echo mine' > $TD/sub/a.sh; $D pull hv1 sub/a.sh >/dev/null 2>&1; rc "pull keeps uncommitted work" $? 1
+$G checkout -q -- .; $D pull hv1 sub/a.sh >/dev/null; [[ "$(cat $TD/sub/a.sh)" == 'echo host' ]] && ok || bad "pull adopts the host copy"
+# Links, modes, failing reloads and a sudo that asks for a password.
+$G commit -qam three; mkdir -p "$H/real"; mv "$H/a.sh" "$H/real/a.sh"; ln -s "$H/real/a.sh" "$H/a.sh"
+echo 'echo four' > $TD/sub/a.sh; printf 'sub/a.sh %s/a.sh\n' "$H" > $TD/DEPLOY.map; $G add -A; $G commit -qm four; $D push hv1 sub/a.sh --yes >/dev/null
+[[ -L $H/a.sh && "$(cat $H/real/a.sh)" == 'echo four' && "$(stat -c %a $H/real/a.sh)" == 750 ]] && ok || bad "a symlink is kept and its target replaced, mode intact"
+printf 'sub/a.sh %s/a.sh 0700 false\n' "$H" > $TD/DEPLOY.map; out="$($D push hv1 sub/a.sh --yes 2>&1)"; rc "a failed reload is an error" $? 2; has "and says how to repeat it" "$out" 'by hand: ssh hv1 false'
+[[ "$(stat -c %a $H/real/a.sh)" == 700 ]] && ok || bad "a mode change alone is deployed"
+has "current mentions the reload" "$($D push hv1 sub/a.sh --yes)" 'If its reload did not run'
+mkdir -p machines/hv2/TOOLS/sub; cp $TD/sub/a.sh machines/hv2/TOOLS/sub/; $G add -A; $G commit -qm copy
+[[ "$(bash -c 'MACHINES_DIR="$PWD/machines"; . tools/lib.sh; tool_versions "$MACHINES_DIR/hv2/TOOLS/sub/a.sh"' | wc -l)" == 1 ]] && ok || bad "a copied script has its own versions"
+cp "$T/bin/sudo" "$T/sudo.ok"; printf '#!/bin/sh\nexit 1\n' > "$T/bin/sudo"; out="$($D status hv1 2>&1)"
+has "a sudo failure is named" "$out" 'sudo asks for a password'; hasnt "and not reported as missing" "$out" 'missing on the host'; cp "$T/sudo.ok" "$T/bin/sudo"
+$D push hv1 ../CLAUDE.md --yes >/dev/null 2>&1; rc "a path outside TOOLS/ is refused" $? 2
+}
+
+t_init() {
+g() { git -C machines -c user.name=t -c user.email=t@t "$@"; }
+[[ -d machines/.git ]] && ok || bad "scaffolding creates the machines repo"
+sum="$(find machines -name STATE.md -exec cat {} + | sha256sum)"; tools/init_machines.sh >/dev/null; rc "init is repeatable" $? 0
+[[ "$sum" == "$(find machines -name STATE.md -exec cat {} + | sha256sum)" ]] && ok || bad "init never touches records"
+g add -A; g commit -qm ok >/dev/null 2>&1; rc "a clean commit passes" $? 0
+echo x > machines/hv1/id_ed25519; g add -A; g commit -qm key >/dev/null 2>&1; rc "a key file is refused" $? 1; g rm -qf --cached hv1/id_ed25519; rm machines/hv1/id_ed25519
+echo 'password = hunter2hunter2' >> machines/hv1/CONTEXT.md; g add -A; g commit -qm pw >/dev/null 2>&1; rc "a secret is refused" $? 1; g checkout -q HEAD -- .
+f=machines/hv1/CONTEXT.md; echo 'password = hunter2hunter2' >> $f; g add -A; sed -i '$d' $f
+g commit -qm staged >/dev/null 2>&1; rc "what is staged is scanned, not the working tree" $? 1; g add -A
+echo 'password = hunter2hunter2' > machines/hv1/scratch.md; echo note >> $f; g add hv1/CONTEXT.md; g commit -qm other >/dev/null 2>&1; rc "an unstaged file blocks nothing" $? 0; rm machines/hv1/scratch.md
+{ echo '-----BEGIN OPENSSH PRIVATE KEY-----'; head -c 600000 /dev/urandom | base64; } > machines/hv1/TOOLS/big.txt; g add -A; g commit -qm big >/dev/null 2>&1; rc "a key in a large file is refused" $? 1; g rm -qf --cached hv1/TOOLS/big.txt; rm machines/hv1/TOOLS/big.txt
+echo 'DB_PASSWORD=hunter2hunter2' > machines/hv1/TOOLS/x.sh; g add -A; g commit -qm sh >/dev/null 2>&1; rc "a secret in a script is refused" $? 1
+echo 'DB_PASSWORD="$(cat /etc/x)"' > machines/hv1/TOOLS/x.sh; g add -A; g commit -qm sh >/dev/null 2>&1; rc "reading a secret from a file is fine" $? 0
+echo 'const uint CREATE_SECRET = 0x00000010;' > machines/hv1/TOOLS/x.sh; g add -A; g commit -qm hex >/dev/null 2>&1; rc "a hex constant is not a secret" $? 0
+mv templates "$T/tpl"; mv tools/validate.sh "$T/val"; echo n >> $f; g commit -qam x >/dev/null 2>&1; rc "no scanner, no commit" $? 1; g checkout -q HEAD -- .; mv "$T/val" tools/validate.sh
+git init -q --bare "$T/remote.git"; g remote add origin "$T/remote.git"
+g push -q origin HEAD >/dev/null 2>&1; rc "an unapproved remote is refused" $? 1
+g config --add tuneladora.privateRemote "$T/remote.git"; g push -q origin HEAD >/dev/null 2>&1; rc "an approved remote works" $? 0; mv "$T/tpl" templates
+}
+
+SECTIONS=(t_backups t_deploy t_init t_reconcile_guests t_reconcile_services t_reconcile_write t_fleet t_log t_validate)
 for f in "${SECTIONS[@]}"; do section "$f"; done
 wait
 for f in "${SECTIONS[@]}"; do

@@ -28,14 +28,16 @@ Usage:
   tools/fleet.sh path   <machine>
   tools/fleet.sh brief  <machine>
   tools/fleet.sh impact <machine>
+  tools/fleet.sh backups
   tools/fleet.sh run    <selectors|--all> [--jobs N] [--timeout S] -- <command>
 
   list    Machines matching every selector (all of them when none is given).
   path    The machine's folder, relative to the repo root.
   brief   The whole L1 read (SPEC.md §3) in one call: STATE.md, the machine's
-          CLAUDE.md, and a digest of its parent.
+          CLAUDE.md, the list of its service notes, and a digest of its parent.
   impact  Blast radius: everything hosted beneath the machine, and every machine
           that depends on it or on one of those, transitively.
+  backups Backup policy of every machine, the ones that need attention first.
   run     Run one command on every selected machine in parallel and group the output.
           For INSPECTION. Changes go through /fleet or /task, which add a canary,
           verification and the vault write.
@@ -71,8 +73,15 @@ inventory() {
   done < <(discover_machines)
   (( ${#files[@]} > 0 )) || die "no STATE.md found under machines/"
   printf '%s\0' "${files[@]}" | xargs -0 awk -v root="$REPO_ROOT/" "$FM_AWK_LIB"'
-    function out(   i, line) {
+    function out(   i, line, p, t) {
       if (path == "") return
+      # Topology comes from the folder (SPEC.md §1.2).
+      p = path; sub(/\/[^\/]*$/, "", p); t = ""
+      if (sub(/\/VMs$/, "", p)) t = "vm"
+      else if (sub(/\/CTs\/LXC$/, "", p)) t = "lxc"
+      else if (sub(/\/CTs\/Docker$/, "", p)) t = "docker"
+      if (t == "") { val["type"] = (val["type"] == "vm" ? "vm" : "bare-metal"); val["parent"] = "null" }
+      else { sub(/.*\//, "", p); val["type"] = t; val["parent"] = p }
       line = name
       for (i = 2; i <= nk; i++) line = line "\037" val[keys[i]]
       print line "\037" path
@@ -104,7 +113,7 @@ inventory() {
 CMD="$1"; shift
 case "$CMD" in
   -h|--help|help) usage; exit 0 ;;
-  list|path|brief|impact|run) ;;
+  list|path|brief|impact|backups|run) ;;
   *) die "unknown command: $CMD (see --help)" ;;
 esac
 
@@ -143,6 +152,8 @@ case "$CMD" in
   path|brief|impact)
     [[ -n "$TARGET" ]] || die "$CMD needs a machine name"
     (( HAVE_SELECTOR || ALL )) && die "$CMD takes one machine name, not selectors" ;;
+  backups)
+    [[ -z "$TARGET" ]] && (( ! HAVE_SELECTOR && ! ALL )) || die "backups takes no arguments" ;;
   list|run)
     [[ -z "$TARGET" ]] || die "unexpected argument '$TARGET' (use --machine $TARGET)" ;;
 esac
@@ -200,6 +211,10 @@ brief)
     printf '\n===== %s\n' "$f"
     if [[ -f "$dir/$f" ]]; then cat -- "$dir/$f"; else printf '(missing)\n'; fi
   done
+  if compgen -G "$dir/vault/services/*.md" >/dev/null; then
+    printf '\n===== vault/services/ (L2: read only the one the task touches)\n'
+    (cd "$dir/vault/services" && printf '%s ' *.md && echo)
+  fi
   IFS=$'\t' read -r parent _ < <(expected_parent_type "$dir")
   if [[ "$parent" != null && "$parent" != UNKNOWN ]] && pdir="$(machine_dir "$parent")" && [[ -f "$pdir/STATE.md" ]]; then
     ps="$pdir/STATE.md"
@@ -226,6 +241,18 @@ list)
              { printf f, $1, $2, d($3), d($7), d($8), d($10), d($12), d($11), d($9); n++ }
              END { printf "%d machine(s)\n", n }' <<< "$rows" ;;
   esac
+  ;;
+
+backups)
+  while IFS= read -r d; do
+    [[ -f "$d/STATE.md" ]] || continue
+    IFS=$'\t' read -r rank why < <(backup_attention "$d/STATE.md")
+    printf '%s\t%s\t%s\t%s\t%s\n' "$rank" "${d##*/}" "$(fm_sub "$d/STATE.md" backups policy)" \
+      "$(fm_sub "$d/STATE.md" backups last_verified)" "$why"
+  done < <(discover_machines) | sort -s -k1,1n | awk -F'\t' '
+    BEGIN { f = "%-22s %-15s %-13s %s\n"; printf f, "MACHINE", "POLICY", "VERIFIED", "ATTENTION" }
+    { printf f, $2, ($3 == "" ? "-" : $3), ($4 == "null" || $4 == "" ? "-" : $4), ($5 == "" ? "-" : $5); if ($1 == 0) n++ }
+    END { printf "%d of %d need attention\n", n, NR }'
   ;;
 
 impact)
