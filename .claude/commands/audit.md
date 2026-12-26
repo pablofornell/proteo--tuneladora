@@ -20,18 +20,15 @@ Give it:
 - the instruction to run both tools and interpret their output. The exact CLIs —
   every flag below exists, and nothing else does:
   ```bash
-  ./tools/validate.sh  [--quiet] [--machine <name>]
-  ./tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write]
+  ./tools/validate.sh  [--quiet] [--machine <name>]...
+  ./tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]
   ```
   Both reject a bare positional name with "Unknown option". Scope with
   `--machine $machine`; omit it for a full sweep. **Never pass `--write`** from this
   command — it updates `last_reconciled:` and `status:` in `STATE.md`, which is
   exactly the silent application this command exists to avoid.
-- the reading tiers: **L1** always (`STATE.md`, `CLAUDE.md`, parent's `STATE.md`),
-  **L2** only when a finding touches a service/config/package, **L3 by `grep` only**
-  — never a full read of `03_TASK_LOG.md` or `archive/*`. An audit that reads the
-  whole vault has already failed at its own job (~77 KB / ~19k tokens, 38 % of it log
-  history).
+- the reading rule: start from the tools' output; `tools/fleet.sh brief` only for a machine
+  with a finding, L2 only when the finding touches a service, **L3 by `grep` only**
 - the requirement to classify each finding and say who would apply the fix
 
 ## Summarise the drift
@@ -60,6 +57,8 @@ say who executes:
 | duplication (a `STATE.md` fact restated in prose) | `vault-writer` — delete the prose copy; `STATE.md` is the single source of truth |
 | structural (missing file, dangling `parent`, child missing from the parent's `08_CONTAINERS.md`) | `vault-writer`, or `tools/new_machine.sh` for a whole missing folder |
 | **secret-leak** (a live value in a vault file) | **operator first** — see below |
+| moved (a guest now runs on another hypervisor) | orchestrator: `git mv` inside `machines/`, then `vault-writer` (`SPEC.md §8.1`) |
+| tooling (the check cannot see a correct record) | `vault-writer`: `TOOLS/DEPLOY.map`, or the Unit cell |
 | benign | nobody; say why it is benign |
 
 ### Secret leaks are a special case
@@ -81,6 +80,8 @@ documents) or run `/task` (for machines). `last_reconciled` in `STATE.md` is bum
 only when `reconcile.sh` actually ran against that machine — either by `vault-writer`
 as part of a confirmed correction, or by the operator running
 `./tools/reconcile.sh --machine <name> --write` themselves.
+
+After corrections are applied, regenerate the fleet report: `tools/fleet_index.sh`.
 
 ## Report
 

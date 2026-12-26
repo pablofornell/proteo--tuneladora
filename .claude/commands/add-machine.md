@@ -26,9 +26,8 @@ Wrong workflow? Route first and stop:
 ./tools/new_machine.sh $name --type bare-metal
 ```
 
-(For a VM: `--type vm --parent <host>`. The full CLI is
-`<machine-name> [--type bare-metal|vm|lxc|docker] [--parent <name>] [--hosts-children]`
-— there are no other flags.)
+(For a VM: `--type vm --parent <host>`; without `--parent` for a VPS or cloud VM whose
+hypervisor is not managed here.)
 
 It creates the folder, `STATE.md`, `CLAUDE.md`, `CONTEXT.md` and the canonical vault
 set (`00_INDEX 01_SYSTEM_INFO 02_SERVICES 03_TASK_LOG 04_NOTES 05_SECURITY
@@ -41,7 +40,7 @@ alone at this point** — `ip`, `os`, `status` and the rest are genuinely unknow
 Phase 4, and `unknown`/`null` are the honest values. Do not invent them, and do not
 hand-write a replacement block here; Phase 4 step 9 fills it in.
 
-Log the scaffolding in `03_TASK_LOG.md` via `vault-writer`.
+The scaffold writes its own first `03_TASK_LOG.md` entry.
 
 ### ⏸ HANDOFF 1 — AGENT → HUMAN
 
@@ -114,54 +113,15 @@ Then sequential again:
 7. Configure automatic security updates with the OS-appropriate tool → `07_UPDATES.md`
 8. Verify or configure a backup job → `06_BACKUPS.md`. "no backup — intentional" is a
    valid and required entry when that is the truth.
-9. Complete `STATE.md`. Keys stay in this canonical order and the enums are closed —
-   `tools/validate.sh` FAILs on any other value (`SPEC.md §1.1`):
-
-   ```yaml
-   ---
-   machine: $name
-   type: bare-metal               # bare-metal | vm | lxc | docker
-   parent: null                   # null for a root node; a VM names its host
-   container_id: null             # null for bare-metal and VMs
-   connection: direct             # direct | proxyjump | docker-exec
-   ssh_alias: $name
-   ip: 192.168.0.10
-   ip_assignment: static          # static | dhcp | none
-   status: running                # running | stopped | unknown
-   os: "Ubuntu 24.04"
-   depends_on: []                 # service-level only — see below
-   provides_to: []
-   backups:
-     configured: false
-     destination: null
-     last_verified: null
-   auto_updates:
-     configured: true
-     tool: unattended-upgrades
-     schedule: "daily + weekly full-upgrade Sun 05:00 UTC"
-   last_reconciled: 2026-09-12    # YYYY-MM-DD
-   ---
-   ```
-
-   - There is **no `children` key** — the directory tree is the topology, and
-     `validate.sh` FAILs if you add one.
-   - `depends_on` / `provides_to` are lists of mappings, and every `machine:` they
-     name must resolve to a real machine folder:
-     ```yaml
-     provides_to:
-       - machine: hef-docker
-         role: reverse-proxy
-         detail: "publishes ups.home.lan -> 192.168.0.22:8088"
-     ```
-     They record **service-level** relationships only (`SPEC.md §1.2`). Containment is
-     already carried by `parent`; do not restate the tree here.
-   - `backups.last_verified` means a restore or snapshot listing was actually
-     observed, not that a job exists.
-   - Keep `00_INDEX.md`'s status block consistent with this, and do not restate any of
-     these facts in prose elsewhere.
+9. Complete `STATE.md`. Read `SPEC.md §1.1`–`§1.4` first: keys, order, enums and the rules
+   for `depends_on` / `provides_to` are there, and `tools/validate.sh` FAILs anything else.
+   Set `site` and `tags` if the fleet uses them (`tools/fleet.sh list` shows which exist).
+   `backups.last_verified` means a restore or snapshot listing was actually observed. Leave
+   `last_reconciled` for the reconcile run at the end.
 10. Write `CLAUDE.md` with the real machine-specific rules discovered during setup:
-    critical services, ports not to bind, restart-required quirks, important paths.
-11. Log the full setup in `03_TASK_LOG.md` via `vault-writer`.
+    critical services, ports not to bind, restart-required quirks, important paths. If it
+    hosts guests, the commands to list, enter, start and stop them.
+11. Log the full setup with `tools/log_entry.sh --machine $name`.
 
 If this machine has a parent, add it to the **parent's** `08_CONTAINERS.md`.
 
@@ -170,11 +130,10 @@ If this machine has a parent, add it to the **parent's** `08_CONTAINERS.md`.
 ## Finish
 
 ```bash
-./tools/validate.sh --machine $name
+./tools/validate.sh --machine $name            # must be 0 FAIL
+./tools/reconcile.sh --machine $name --write   # record vs. reality; stamps last_reconciled
+./tools/fleet_index.sh
 ```
-
-(`validate.sh` takes `--quiet` and `--machine <name>` only; a bare name is rejected
-with "Unknown option". Exit status is 0 when nothing FAILed, 1 otherwise.)
 
 Report the result, then print the `/connect $name` briefing so the operator sees
 exactly what was recorded.

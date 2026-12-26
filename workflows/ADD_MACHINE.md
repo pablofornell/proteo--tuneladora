@@ -39,6 +39,9 @@ bash tools/new_machine.sh <name> --type bare-metal
 
 # VM on an existing host
 bash tools/new_machine.sh <name> --type vm --parent <host>
+
+# VPS or cloud VM: its hypervisor is not managed here, so it is a root node
+bash tools/new_machine.sh <name> --type vm
 ```
 
 The script is the single source of truth for layout (`SPEC.md §8`). It creates:
@@ -57,7 +60,7 @@ Then fill `STATE.md` (`SPEC.md §1`) with what is already known and leave the re
 (`unknown` / `null`). There is **no `children:` key** — the folder tree is the topology,
 and a hand-maintained child list is forbidden.
 
-Log the scaffolding in `vault/03_TASK_LOG.md` (`SPEC.md §4.1`, all seven fields).
+The scaffold writes its own first `vault/03_TASK_LOG.md` entry.
 
 **Stop here and hand over.** Print the Phase 2 commands, filled in, and wait.
 
@@ -164,26 +167,18 @@ Then sequential again:
 9. **Complete `STATE.md`**: `ip`, `ip_assignment`, `status`, `os`, `ssh_alias`,
    `backups`, `auto_updates`, `last_reconciled`. Fill the `## Services` table, set
    `## Open Issues` (`none` if there are none) and write `## Read Next` — that section
-   is what keeps later L2/L3 reads targeted (`SPEC.md §3`). Keep `STATE.md` under 2 KB;
-   overflow belongs in a vault note.
+   is what keeps later L2/L3 reads targeted (`SPEC.md §3`). Set `site` and `tags` if the
+   fleet uses them (`SPEC.md §1.4`). Keep `STATE.md` small; overflow belongs in a vault note.
 10. **Write `CLAUDE.md`** with the machine-specific rules actually discovered: critical
-    services, ports not to bind, restart-required quirks, important paths.
+    services, ports not to bind, restart-required quirks, important paths. If the machine
+    hosts guests, record the commands that list, enter, start and stop them: every later
+    task on a guest relies on that.
 11. **If the machine has a parent** (VM case), add a row for it to the parent's
     `vault/08_CONTAINERS.md`. The parent owns that file; the child never maintains a
     child list of its own.
-12. **Log the setup** in `vault/03_TASK_LOG.md`.
+12. **Log the setup** with `tools/log_entry.sh --machine <name>`.
 
-### Reading, from here on
-
-Once the machine exists, later tasks read by tier (`SPEC.md §3`) — **not** the whole
-folder:
-
-- **L1, always:** root `CLAUDE.md`, `<machine>/STATE.md`, `<machine>/CLAUDE.md`, plus the
-  parent's `STATE.md` for a VM. Budget ~4 KB.
-- **L2, for service/config/package work:** `vault/02_SERVICES.md`, `vault/04_NOTES.md`,
-  `CONTEXT.md`.
-- **L3, investigation only, by `grep`:** `03_TASK_LOG.md`, `archive/*` and the remaining
-  numbered notes. Never `cat` one whole.
+From here on, tasks read by tier (`SPEC.md §3`), starting with `tools/fleet.sh brief <name>`.
 
 ---
 
@@ -211,15 +206,12 @@ tools/reconcile.sh --machine <name>
 `reconcile.sh` is read-only against the remote machine; it never writes there. Exit 0
 means no drift, 1 means findings, 2 is a tool error. Useful flags: `--offline` (skip all
 SSH, vault-internal consistency only), `--json`, and `--write` (updates **only**
-`last_reconciled:` and `status:` in `STATE.md`, and only when status drift is the sole
-finding). Everything else stays a judgement call.
+`last_reconciled:` and `status:` in `STATE.md`, and only for a machine that answered and
+whose sole drift, if any, is the status). Everything else stays a judgement call. Finish
+with `--write` once the drift is resolved, then `tools/fleet_index.sh`.
 
 For a full read-only sweep with proposed fixes, use the `/audit [machine]` command,
 which delegates to the read-only `drift-auditor` subagent.
-
-Task logs are bounded at 5 entries; `tools/rotate_tasklog.sh [--dry-run] [--machine
-<name>] [--keep <n>]` moves older entries verbatim into `vault/archive/<YYYY>-Q<N>.md`
-(`SPEC.md §4.2`).
 
 ---
 

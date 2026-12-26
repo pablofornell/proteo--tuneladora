@@ -38,8 +38,8 @@ Repository-level follow-ups only. **Per-machine issues do not live here.**
   are next started, since both are down and nothing can be verified while they are.
 
 - **A UI.** Some way to see the fleet — machines, status, open issues, last reconcile —
-  without reading markdown by hand. `tools/reconcile.sh --json` already emits
-  machine-readable output, so a read-only dashboard over that is the cheapest first
+  without reading markdown by hand. `tools/fleet.sh list --format tsv` and
+  `tools/reconcile.sh --json` already emit machine-readable output, so a read-only dashboard over that is the cheapest first
   version.
 - **Historical task logs are not in English.** `03_TASK_LOG.md` and `vault/archive/*`
   keep existing entries verbatim in whatever language they were written; `SPEC.md §4.3`
@@ -53,4 +53,5 @@ Repository-level follow-ups only. **Per-machine issues do not live here.**
   the policy to them or state explicitly that they are exempt. Related, and worse:
   `tools/reconcile.sh` reports that a repo `TOOLS/` copy is **not** evidence of what is
   deployed — those snapshots drift in both directions and nothing keeps them in sync.
+  `TOOLS/DEPLOY.map` (`SPEC.md §8.2`) now says where each file is deployed, not which wins.
   Deciding which copy is authoritative is still an open question.

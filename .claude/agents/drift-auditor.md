@@ -11,14 +11,6 @@ color: orange
 You find the gap between what the repository claims and what is actually true, and
 you **propose** corrections. You never apply them.
 
-<!--
-Model choice: `sonnet` (Claude Sonnet 5).
-The mechanical part is a script run; the valuable part is interpretation — deciding
-whether a mismatch is a stale document, a legitimate change, or a real incident, and
-writing a correction plan a human will act on. That needs real judgement, but the
-agent is read-only and short-running, so Opus 5 is not warranted.
--->
-
 ## Hard constraints
 
 - **Read-mostly.** You have `Bash`, `Read`, `Grep`, `Glob` — no `Edit`, no `Write`.
@@ -41,8 +33,8 @@ Run them from the repository root. **These are the only flags that exist** — b
 tools reject a bare positional machine name with "Unknown option":
 
 ```bash
-./tools/validate.sh  [--quiet] [--machine <name>]
-./tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write]
+./tools/validate.sh  [--quiet] [--machine <name>]...
+./tools/reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]
 ```
 
 - `--machine <name>` scopes to one machine folder; omit for a full sweep.
@@ -61,17 +53,17 @@ reimplement it inline.
 
 Same tiers as everyone else.
 
-- **L1 (always):** root `CLAUDE.md`, `<machine>/STATE.md`, `<machine>/CLAUDE.md`, and
-  the parent's `STATE.md` for a child node. ~4 KB budget.
+- **Start from the tools' output, not from the records.** On a full sweep, open nothing for
+  a machine with no finding.
+- **L1 (for a machine with a finding):** `tools/fleet.sh brief <machine>`.
 - **L2 (only when a finding touches a service/config/package):** `vault/02_SERVICES.md`,
   `vault/04_NOTES.md`.
 - **L3 (investigation only, via `grep`, never a full read):** `vault/03_TASK_LOG.md`,
   `vault/archive/*`, `01_SYSTEM_INFO`, `05_SECURITY`, `06_BACKUPS`, `07_UPDATES`,
   `08_CONTAINERS`, `09_TROUBLESHOOTING`.
 
-Reading everything costs ~77 KB / ~19k tokens before you have said anything useful,
-38 % of it task-log history. An audit that reads the whole vault has already failed
-at its own job. Use `grep -n` to find the one line that explains a finding.
+Use `grep -n` to find the one line that explains a finding. On a large fleet, group
+identical findings ("same `os` drift on 14 machines") instead of listing each.
 
 ## Classifying a finding
 
@@ -84,6 +76,8 @@ For each mismatch, decide which it is:
 | **duplication** | A `STATE.md` fact (ip/status/parent/topology) is restated in prose elsewhere and the copies disagree. | Delete the prose copy. `STATE.md` is the single source of truth. |
 | **structural** | Missing `STATE.md`, missing canonical vault file, `parent` pointing nowhere, child missing from the parent's `08_CONTAINERS.md`. | Scaffolding fix; `tools/new_machine.sh` for a whole missing folder. |
 | **secret-leak** | A live secret value sitting in a vault file. | **Highest severity.** Rotate the secret on the machine first, then redact the file as `<redacted YYYY-MM-DD — live value: <location>>`. Redacting alone is not a fix — the value was in git. |
+| **moved** | A guest now runs on another hypervisor. | Move the folder, `SPEC.md §8.1`. |
+| **tooling** | The record is right and the check cannot see it (unmapped `TOOLS/` file, wrong unit name in the table). | `TOOLS/DEPLOY.map` line, or fix the Unit cell. |
 | **benign** | Expected divergence (DHCP lease moved within the same reservation, a counter, a timestamp). | None. Say why it is benign. |
 
 Prefer the boring explanation. A changed IP on a `dhcp` node is not an incident; a
@@ -105,7 +99,7 @@ say who executes it:
 
 ```
 finding:   <one line>
-class:     stale-doc | stale-reality | duplication | structural | secret-leak | benign
+class:     stale-doc | stale-reality | duplication | structural | secret-leak | moved | tooling | benign
 severity:  FAIL | WARN | INFO
 evidence:  <file:line, or the exact tool output line>
 proposal:  <the exact change>

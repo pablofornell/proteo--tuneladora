@@ -7,7 +7,9 @@
 #
 # Options:
 #   --type             Node type: bare-metal (default), vm, lxc, docker
-#   --parent           Parent machine name (required for vm, lxc, and docker)
+#   --parent           Parent machine name, at any depth in the tree. Required for lxc
+#                      and docker. A vm without one becomes a root node: a VPS or cloud
+#                      VM whose hypervisor is not managed here (SPEC.md §1.2).
 #   --hosts-children   Force generation of vault/08_CONTAINERS.md for an lxc or
 #                      docker node that itself hosts child machines (e.g. an LXC
 #                      running a Docker engine). bare-metal and vm always get it.
@@ -19,9 +21,9 @@
 #
 # Creates the canonical folder and vault structure under the correct path:
 #   bare-metal → machines/<name>/
-#   vm         → machines/<parent>/VMs/<name>/
-#   lxc        → machines/<parent>/CTs/LXC/<name>/
-#   docker     → machines/<parent>/CTs/Docker/<name>/
+#   vm         → <parent folder>/VMs/<name>/   (machines/<name>/ without --parent)
+#   lxc        → <parent folder>/CTs/LXC/<name>/
+#   docker     → <parent folder>/CTs/Docker/<name>/
 #
 # This script is the single source of truth for machine folder structure.
 # Run it instead of manually creating files to ensure consistency with SPEC.md.
@@ -35,6 +37,12 @@ PARENT=""
 HOSTS_CHILDREN=0
 RETROFIT_CONTAINERS=0
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+MACHINES_DIR="$REPO_ROOT/machines"
+# shellcheck source=tools/lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
 # ── Parse arguments ────────────────────────────────────────────────────────────
 
 if [[ $# -lt 1 ]]; then
@@ -47,6 +55,9 @@ shift
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --type|--parent)
+      [[ -n "${2:-}" ]] || { echo "Error: $1 needs a value" >&2; exit 1; }
+      ;;&
     --type)
       MACHINE_TYPE="$2"
       shift 2
@@ -78,6 +89,10 @@ if [[ ! "$MACHINE" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$ ]]; then
   exit 1
 fi
 
+case "$MACHINE" in
+  vault|archive) echo "Error: '$MACHINE' is a reserved folder name" >&2; exit 1 ;;
+esac
+
 # ── Validate type ──────────────────────────────────────────────────────────────
 
 case "$MACHINE_TYPE" in
@@ -90,20 +105,13 @@ esac
 
 # ── Validate parent requirement ────────────────────────────────────────────────
 
-if [[ "$MACHINE_TYPE" != "bare-metal" ]] && [[ -z "$PARENT" ]]; then
-  echo "Error: --parent is required when --type is vm, lxc, or docker" >&2
-  exit 1
-fi
-
-if [[ -n "$PARENT" ]] && [[ ! "$PARENT" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$ ]]; then
-  echo "Error: parent name must be lowercase alphanumeric with hyphens" >&2
-  exit 1
-fi
+case "$MACHINE_TYPE" in
+  lxc|docker) [[ -n "$PARENT" ]] || { [[ "$RETROFIT_CONTAINERS" -eq 1 ]] || { echo "Error: --parent is required when --type is lxc or docker" >&2; exit 1; }; } ;;
+  bare-metal) [[ -z "$PARENT" ]] || { echo "Error: a bare-metal machine is a root node and takes no --parent (use depends_on for relationships)" >&2; exit 1; } ;;
+esac
 
 # ── Resolve paths ──────────────────────────────────────────────────────────────
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DATE="$(date +%Y-%m-%d)"
 
 # Determine the subfolder based on type
@@ -114,9 +122,15 @@ case "$MACHINE_TYPE" in
   docker)     SUBDIR="CTs/Docker" ;;
 esac
 
-# Build the full machine directory path
-if [[ -n "$PARENT" && -n "$SUBDIR" ]]; then
-  MACHINE_DIR="$REPO_ROOT/machines/$PARENT/$SUBDIR/$MACHINE"
+# Build the full machine directory path. The parent may itself be a guest at any
+# depth, so it is looked up in the tree instead of assumed to be a root node.
+if [[ -n "$PARENT" ]]; then
+  if ! PARENT_DIR="$(machine_dir "$PARENT")"; then
+    echo "Error: parent machine '$PARENT' not found (or its name is not unique) under machines/." >&2
+    echo "       Known machines: $(discover_machines | sed 's#.*/##' | paste -sd' ')" >&2
+    exit 1
+  fi
+  MACHINE_DIR="$PARENT_DIR/$SUBDIR/$MACHINE"
 else
   MACHINE_DIR="$REPO_ROOT/machines/$MACHINE"
 fi
@@ -132,19 +146,13 @@ if [[ "$RETROFIT_CONTAINERS" -eq 0 ]] && [[ -d "$MACHINE_DIR" ]]; then
   exit 1
 fi
 
-# ── Guard: parent must exist (if specified) ────────────────────────────────────
-
-if [[ -n "$PARENT" ]]; then
-  # Resolve the parent directory path
-  if [[ -n "$SUBDIR" ]]; then
-    # Parent could be bare-metal or itself a child; check both possibilities
-    PARENT_DIR="$REPO_ROOT/machines/$PARENT"
-    if [[ ! -d "$PARENT_DIR" ]]; then
-      echo "Error: parent machine '$PARENT' not found." >&2
-      echo "       Expected at: machines/$PARENT/" >&2
-      echo "       (Or machines/<grandparent>/VMs/$PARENT/ if the parent is itself a child)" >&2
-      exit 1
-    fi
+# Names are the fleet-wide key (SSH alias, depends_on, --machine), so they are unique
+# across the whole tree and not just within one parent.
+if [[ "$RETROFIT_CONTAINERS" -eq 0 ]]; then
+  TAKEN="$(discover_machines | awk -v n="$MACHINE" '{ b = $0; sub(/.*\//, "", b) } b == n')"
+  if [[ -n "$TAKEN" ]]; then
+    echo "Error: a machine named '$MACHINE' already exists at ${TAKEN#"$REPO_ROOT/"}. Names are unique across the fleet." >&2
+    exit 1
   fi
 fi
 
@@ -156,6 +164,9 @@ case "$MACHINE_TYPE" in
   lxc)        CONNECTION_MODEL="proxyjump" ;;
   docker)     CONNECTION_MODEL="docker-exec" ;;
 esac
+# A docker child has no SSH endpoint: it is reached through its parent.
+SSH_ALIAS="$MACHINE"
+[[ "$MACHINE_TYPE" == "docker" ]] && SSH_ALIAS=null
 
 # ── Compute relative path for messages ─────────────────────────────────────────
 
@@ -177,9 +188,9 @@ emit_containers_note() {
 
 ## Inventory
 
-| Child | Type | ID | Connection | Status | Folder |
-|-------|------|----|------------|--------|--------|
-| *(none yet)* | — | — | — | — | — |
+| Name | Type | ID | IP | Connection | Status | Machine Folder |
+|------|------|----|----|------------|--------|----------------|
+| *(none yet)* | — | — | — | — | — | — |
 
 ## Lifecycle
 
@@ -211,23 +222,11 @@ HEREDOC
 
 if [[ "$RETROFIT_CONTAINERS" -eq 1 ]]; then
   # The machine may sit anywhere in the tree, so locate it by folder name.
-  FOUND=()
-  while IFS= read -r d; do
-    [[ -n "$d" ]] && FOUND+=("$d")
-  done < <(find "$REPO_ROOT/machines" -name '.git' -prune -o -type d -name "$MACHINE" -print | sort)
-
-  if [[ ${#FOUND[@]} -eq 0 ]]; then
-    echo "Error: machine '$MACHINE' not found under machines/." >&2
+  if ! MACHINE_DIR="$(machine_dir "$MACHINE")"; then
+    echo "Error: machine '$MACHINE' not found (or its name is not unique) under machines/." >&2
     echo "       --containers-note only retrofits an existing machine folder." >&2
     exit 1
   fi
-  if [[ ${#FOUND[@]} -gt 1 ]]; then
-    echo "Error: machine name '$MACHINE' is ambiguous — found:" >&2
-    printf '       %s\n' "${FOUND[@]#"$REPO_ROOT/"}" >&2
-    exit 1
-  fi
-
-  MACHINE_DIR="${FOUND[0]}"
   VAULT_DIR="$MACHINE_DIR/vault"
   REL_PATH="${MACHINE_DIR#$REPO_ROOT/}"
 
@@ -269,7 +268,7 @@ case "$MACHINE_TYPE" in
 esac
 
 # ── STATE.md ───────────────────────────────────────────────────────────────────
-# L1 context: YAML frontmatter + a short body, kept under 2 KB.
+# L1 context: YAML frontmatter + a short body, kept small (SPEC.md §1, §3).
 # There is deliberately no `children:` key — the child list is derived from the
 # directory tree, which is the only source of truth for containment.
 
@@ -280,7 +279,7 @@ type: $MACHINE_TYPE
 parent: ${PARENT:-null}
 container_id: null
 connection: $CONNECTION_MODEL
-ssh_alias: $MACHINE
+ssh_alias: $SSH_ALIAS
 ip: null
 ip_assignment: unknown
 status: unknown
@@ -295,7 +294,7 @@ auto_updates:
   configured: false
   tool: null
   schedule: null
-last_reconciled: $DATE
+last_reconciled: null
 ---
 
 # $MACHINE
@@ -383,6 +382,8 @@ HEREDOC
 
 # ── 00_INDEX.md ────────────────────────────────────────────────────────────────
 
+# Links are path-qualified from the vault root, machines/ (SPEC.md §7).
+VAULT_REL="${VAULT_DIR#"$MACHINES_DIR"/}"
 cat > "$VAULT_DIR/00_INDEX.md" << HEREDOC
 # $MACHINE — Vault Index
 
@@ -390,15 +391,15 @@ cat > "$VAULT_DIR/00_INDEX.md" << HEREDOC
 
 | File | Contents |
 |------|----------|
-| [[01_SYSTEM_INFO]] | OS, kernel, hardware, IPs, admin users |
-| [[02_SERVICES]] | Running services, ports, config paths |
-| [[03_TASK_LOG]] | Chronological log of all tasks performed |
-| [[04_NOTES]] | Free-form observations, warnings, scope limits |
-| [[05_SECURITY]] | SSH access policies, user accounts, restrictions |
-| [[06_BACKUPS]] | Backup jobs, retention, restore procedures, credentials location |
-| [[07_UPDATES]] | Auto-update system, maintenance schedule, manual update procedure |
-| [[08_CONTAINERS]] | Child machines hosted here (parent machines only) |
-| [[09_TROUBLESHOOTING]] | Recurring incidents and their fixes (optional) |
+| [[$VAULT_REL/01_SYSTEM_INFO\|01_SYSTEM_INFO]] | OS, kernel, hardware, IPs, admin users |
+| [[$VAULT_REL/02_SERVICES\|02_SERVICES]] | Running services, ports, config paths |
+| [[$VAULT_REL/03_TASK_LOG\|03_TASK_LOG]] | Chronological log of all tasks performed |
+| [[$VAULT_REL/04_NOTES\|04_NOTES]] | Free-form observations, warnings, scope limits |
+| [[$VAULT_REL/05_SECURITY\|05_SECURITY]] | SSH access policies, user accounts, restrictions |
+| [[$VAULT_REL/06_BACKUPS\|06_BACKUPS]] | Backup jobs, retention, restore procedures, credentials location |
+| [[$VAULT_REL/07_UPDATES\|07_UPDATES]] | Auto-update system, maintenance schedule, manual update procedure |
+| \`08_CONTAINERS\` | Child machines hosted here (parent machines only) |
+| \`09_TROUBLESHOOTING\` | Recurring incidents and their fixes (optional) |
 | \`archive/\` | Rotated task-log entries, one file per quarter (YYYY-QN.md) |
 
 ## Status
@@ -482,7 +483,8 @@ cat > "$VAULT_DIR/03_TASK_LOG.md" << HEREDOC
 **Summary:** Created machine folder structure via \`tools/new_machine.sh $MACHINE --type $MACHINE_TYPE${PARENT:+ --parent $PARENT}\` at \`$REL_PATH\`.
 **Commands run:**
 - \`tools/new_machine.sh $MACHINE --type $MACHINE_TYPE${PARENT:+ --parent $PARENT}\`
-**Rollback:** \`rm -rf "$REL_PATH"\`
+**Verification:** \`tools/validate.sh --machine $MACHINE\` is the check for this step; run it before setup starts.
+**Rollback:** delete the new folder \`$REL_PATH\`
 **Notes:** Awaiting setup before any server operations.
 HEREDOC
 
@@ -701,14 +703,9 @@ case "$MACHINE_TYPE" in
     echo "  3. Tell Tuneladora: 'Container ready for $MACHINE'"
     ;;
   docker)
-    echo "Add to ~/.ssh/config:"
-    echo "──────────────────────────────────────────"
-    echo "Host $MACHINE"
-    echo "  HostName unused"
-    echo "  ProxyCommand ssh $PARENT \"docker exec -i <container-name> sh -c 'if [ -x /bin/bash ]; then exec /bin/bash; else exec /bin/sh; fi'\""
-    echo "  StrictHostKeyChecking no"
-    echo "  UserKnownHostsFile /dev/null"
-    echo "──────────────────────────────────────────"
+    echo "No ~/.ssh/config entry: a container runs no SSH daemon. Reach it through the parent:"
+    echo "  ssh $PARENT \"sudo -n docker exec <container-name> sh -c '<command>'\""
+    echo "  tools/fleet.sh run --machine $MACHINE -- '<command>'     # once container_id is set"
     echo ""
     echo "Discover running containers on parent:"
     echo "  ssh $PARENT \"docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'\""

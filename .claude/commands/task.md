@@ -1,5 +1,5 @@
 ---
-description: The standard day-to-day loop on one machine — L1 read, plan, confirm if destructive, execute via machine-operator, verify, then vault-writer. Use this for ordinary work.
+description: The standard day-to-day loop on one machine — L1 read, plan, confirm if destructive, execute (directly, or via machine-operator when long or noisy), verify, write the vault. Use this for ordinary work.
 argument-hint: <machine> <description of the task>
 allowed-tools: Read, Grep, Glob, Bash, Agent(machine-operator, vault-writer, drift-auditor)
 ---
@@ -14,24 +14,21 @@ skip the vault write.
 
 ---
 
-## Step 1 — Resolve and L1 read (you, not a subagent)
+## Step 1 — L1 read (you, not a subagent)
 
-Resolve the folder from the tree (`machines/<host>/`, `.../VMs/<n>/`,
-`.../CTs/LXC/<n>/`, `.../CTs/Docker/<n>/`); confirm via `machine:` in `STATE.md`.
+```bash
+tools/fleet.sh brief $1
+```
 
-Read **L1 only**, ~4 KB:
-
-- `<folder>/STATE.md`
-- `<folder>/CLAUDE.md`
-- the parent's `STATE.md`, if this is a `vm`/`lxc`/`docker` node
+If the task can interrupt the machine or anything it serves (reboot, network, DNS, storage,
+hypervisor, a shared service), also run `tools/fleet.sh impact $1`.
 
 Escalate to **L2** (`vault/02_SERVICES.md`, `vault/04_NOTES.md`) **only if** the task
-touches a service, a config file or a package. For anything historical, **L3 by grep
-only** (`03_TASK_LOG.md`, `archive/*`, `01_SYSTEM_INFO`, `05_SECURITY`, `06_BACKUPS`,
-`07_UPDATES`, `08_CONTAINERS`, `09_TROUBLESHOOTING`) — `grep -n`, never `cat`.
+touches a service, a config file or a package. For anything historical, **L3 by `grep -n`
+only**, never `cat` (`SPEC.md §3`).
 
-Reading the whole vault costs ~77 KB / ~19k tokens before a single command runs, 38 %
-of it task-log history. Don't.
+If `$1` is a group rather than a machine, or the task is the same change on several
+machines, this is the wrong command: use `/fleet`.
 
 ## Step 2 — Plan
 
@@ -41,7 +38,7 @@ State, in five lines or fewer:
 - the exact commands,
 - the verification command and its expected result,
 - the rollback,
-- whether this is destructive.
+- whether this is destructive, and what `impact` says is affected.
 
 Check the plan against the machine's own `CLAUDE.md` — machine-specific rules
 override global ones (capabilities that must be re-applied, services that need an
@@ -58,43 +55,37 @@ Read-only inspection needs no confirmation. When in doubt, ask — it costs one 
 Container lifecycle (start/stop/destroy) is driven **from the parent**, never from
 inside the child. If the task implies that, the target of the operation is the parent.
 
-## Step 4 — Execute via `machine-operator`
+## Step 4 — Execute
 
-Launch the `machine-operator` subagent with:
+**Directly, when it is a handful of commands:** `ssh <ssh_alias> "<command>"`, checking the
+exit code each time. A subagent would cost more than it saves.
 
-- `machine_path` — the resolved folder
-- `task` — the specific, bounded description
-- `tier` — which reading tier it should use
-- the plan from step 2, including the verification command
-- a reminder that it must return the structured block
+**Through one `machine-operator`, when the work is long or its output is noisy** (installs,
+debugging, log digging). Give it the machine name, the bounded task, the plan from step 2
+with its verification command, the L1 output you already have, and the reading tier. It
+returns a structured block.
 
-It connects as the `tuneladora` user via the alias in `STATE.md`, escalates with
-`sudo`, checks exit codes, and never connects as root (a hook enforces that).
-
-For a task that genuinely spans several machines, launch **one `machine-operator` per
-machine, in parallel, in a single message**. If some fail: apply the successes, log
-each failure in that machine's `04_NOTES.md`, report which succeeded and which did
-not, and mark the overall task `partial` if at least one succeeded.
+When the task needs different work on several machines (say, a DNS record here and a vhost
+there), launch one `machine-operator` per machine in a single message if the parts are
+independent; otherwise run them in dependency order.
 
 ## Step 5 — Verify
 
-Do not accept the subagent's word. Its block must contain a real verification command
-and a real result. If it does not, send it back to verify before you go further.
+Run the verification command from the plan. If a subagent did the work, its block must
+contain a real verification command and a real result; if it does not, send it back.
 No verification, no `success`.
 
-## Step 6 — Vault write via `vault-writer`
+## Step 6 — Vault write
 
-Hand the `vault_updates` block straight to the `vault-writer` subagent, with
-`machine_path`.
+- **Log entry:** `tools/log_entry.sh --machine $1`, entry on stdin (`SPEC.md §4.1`). It
+  checks, places and rotates.
+- **One or two fields or rows:** edit them yourself (`STATE.md`, `02_SERVICES.md`, …).
+- **Changes across several notes or machines:** hand the `vault_updates` block to
+  `vault-writer`.
 
-- `03_TASK_LOG.md`: the new entry goes at the **top** of the entry list, directly under
-  the file header and above the newest existing entry — never at the bottom, never
-  rewriting existing entries (`SPEC.md §4.1`). In English.
-- `STATE.md` is the single source of truth for ip/status/topology — a change there is
-  not duplicated into prose anywhere.
-- No secret values: locations only, `<redacted YYYY-MM-DD — live value: <location>>`.
-- If a child was added, removed or moved, the **parent's** `08_CONTAINERS.md` gets
-  updated too.
+`STATE.md` is the single source of truth for ip/status/topology; do not restate it in prose.
+No secret values, locations only: `<redacted YYYY-MM-DD — live value: <location>>`. If a
+child was added, removed or moved, the **parent's** `08_CONTAINERS.md` changes too.
 
 ## Step 7 — Report
 

@@ -1,7 +1,9 @@
 # Tuneladora — Agent Instructions
 
-Read `SPEC.md` for repository structure and `CLAUDE.md` for operating rules. Follow
-their tiered machine-context reading, verification, secret handling and vault duties.
+Read `CLAUDE.md` for operating rules and follow its tiered machine-context reading,
+verification, secret handling and vault duties. `SPEC.md` is the reference for repository
+structure: consult the section you need. `tools/fleet.sh --help` is the way to find and
+query machines.
 
 ## Saved SSH access
 

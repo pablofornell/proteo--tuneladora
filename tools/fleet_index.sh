@@ -20,8 +20,7 @@
 #
 # Exit codes: 0 written (or printed), 2 tool error.
 #
-# The frontmatter parsing is the awk approach already proven in tools/validate.sh
-# and tools/reconcile.sh — no yq, no external dependency.
+# Discovery and frontmatter parsing come from tools/lib.sh.
 
 set -euo pipefail
 
@@ -30,6 +29,8 @@ export LC_ALL=C
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 MACHINES_DIR="$REPO_ROOT/machines"
+# shellcheck source=tools/lib.sh
+source "$SCRIPT_DIR/lib.sh"
 OUTPUT="$MACHINES_DIR/00_FLEET.md"
 TO_STDOUT=0
 QUIET=0
@@ -58,141 +59,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -d "$MACHINES_DIR" ]] || die "machines/ directory not found at $MACHINES_DIR"
-
-# ---------------------------------------------------------------------------
-# Frontmatter helpers (same shapes as validate.sh / reconcile.sh)
-# ---------------------------------------------------------------------------
-
-# fm_block <file> -> the YAML frontmatter, without the --- fences.
-fm_block() {
-  awk '
-    NR == 1 && $0 == "---" { inside = 1; next }
-    inside && $0 == "---" { exit }
-    inside { print }
-  ' "$1"
-}
-
-# fm_get <file> <key> -> scalar value of a top-level key, quotes/space trimmed.
-fm_get() {
-  fm_block "$1" | awk -v k="$2" '
-    {
-      if (substr($0, 1, 1) == " " || substr($0, 1, 1) == "\t") next
-      i = index($0, ":")
-      if (i == 0) next
-      if (substr($0, 1, i - 1) != k) next
-      v = substr($0, i + 1)
-      gsub(/^[ \t]+|[ \t]+$/, "", v)
-      gsub(/^"|"$/, "", v)
-      gsub(/^'\''|'\''$/, "", v)
-      print v
-      exit
-    }
-  '
-}
-
-# fm_sub <file> <key> <subkey> -> scalar value nested one level under a mapping key.
-fm_sub() {
-  fm_block "$1" | awk -v k="$2" -v sk="$3" '
-    {
-      if (substr($0, 1, 1) != " " && substr($0, 1, 1) != "\t") {
-        i = index($0, ":")
-        inblk = (i > 0 && substr($0, 1, i - 1) == k) ? 1 : 0
-        next
-      }
-      if (!inblk) next
-      line = $0
-      sub(/^[ \t]+/, "", line)
-      i = index(line, ":")
-      if (i == 0) next
-      if (substr(line, 1, i - 1) != sk) next
-      v = substr(line, i + 1)
-      gsub(/^[ \t]+|[ \t]+$/, "", v)
-      gsub(/^"|"$/, "", v)
-      gsub(/^'\''|'\''$/, "", v)
-      print v
-      exit
-    }
-  '
-}
-
-# fm_items <file> <key> -> one edge per line: machine <TAB> role <TAB> detail
-#
-# Same list shapes reconcile.sh's fm_list handles, but the whole mapping is kept
-# rather than just `machine:` — the role and the detail ARE the payload here:
-#   k: []                       -> nothing
-#   k: [a, b]                   -> a/b with empty role+detail
-#   k:\n  - a                   -> plain scalar item
-#   k:\n  - machine: a
-#         role: r
-#         detail: "d"           -> the mapping shape SPEC.md §1.1 specifies
-fm_items() {
-  fm_block "$1" | awk -v k="$2" '
-    function unquote(v) {
-      gsub(/^[ \t]+|[ \t]+$/, "", v)
-      if (v ~ /^".*"$/) { v = substr(v, 2, length(v) - 2); gsub(/\\"/, "\"", v) }
-      else if (v ~ /^'\''.*'\''$/) { v = substr(v, 2, length(v) - 2) }
-      return v
-    }
-    function flush() {
-      if (m != "") printf "%s\t%s\t%s\n", m, r, d
-      m = ""; r = ""; d = ""
-    }
-    BEGIN { inlist = 0; m = ""; r = ""; d = "" }
-    {
-      line = $0
-      # A non-indented line either opens the key or closes the list.
-      if (substr(line, 1, 1) != " " && substr(line, 1, 1) != "\t") {
-        if (inlist) { flush(); exit }
-        i = index(line, ":")
-        if (i > 0 && substr(line, 1, i - 1) == k) {
-          v = substr(line, i + 1)
-          gsub(/^[ \t]+|[ \t]+$/, "", v)
-          if (v ~ /^\[.*\]$/) {
-            gsub(/^\[|\]$/, "", v)
-            n = split(v, parts, ",")
-            for (j = 1; j <= n; j++) {
-              p = unquote(parts[j])
-              if (p != "" && p != "null") printf "%s\t\t\n", p
-            }
-            exit
-          }
-          if (v == "" || v == "null") { inlist = (v == "") ; next }
-          printf "%s\t\t\n", unquote(v)
-          exit
-        }
-        next
-      }
-      if (!inlist) next
-
-      if (line ~ /^[ \t]*-[ \t]*/) {
-        flush()
-        v = line
-        sub(/^[ \t]*-[ \t]*/, "", v)
-        i = index(v, ":")
-        if (i == 0) { m = unquote(v); next }
-        key = substr(v, 1, i - 1)
-        gsub(/^[ \t]+|[ \t]+$/, "", key)
-        val = unquote(substr(v, i + 1))
-        if (key == "machine" || key == "name") m = val
-        else if (key == "role") r = val
-        else if (key == "detail") d = val
-        next
-      }
-
-      # An indented line without a dash is an attribute of the current item.
-      v = line
-      sub(/^[ \t]+/, "", v)
-      i = index(v, ":")
-      if (i == 0) next
-      key = substr(v, 1, i - 1)
-      val = unquote(substr(v, i + 1))
-      if (key == "machine" || key == "name") m = val
-      else if (key == "role") r = val
-      else if (key == "detail") d = val
-    }
-    END { if (inlist) flush() }
-  '
-}
 
 # Pull the bullets of the STATE.md `## Open Issues` section, one bullet per line.
 # Continuation lines are folded into their bullet so the digest stays a flat list.
@@ -248,8 +114,7 @@ while IFS= read -r state; do
   NAMES+=("$name")
   REL["$name"]="$rel"
   STATE["$name"]="$state"
-done < <(find "$MACHINES_DIR" -name '.git' -prune -o -name '.obsidian' -prune -o \
-              -type f -name 'STATE.md' -print | sort)
+done < <(discover_machines | while IFS= read -r d; do [[ ! -f "$d/STATE.md" ]] || printf '%s\n' "$d/STATE.md"; done)
 
 (( ${#NAMES[@]} > 0 )) || die "no STATE.md found under $MACHINES_DIR"
 
@@ -274,12 +139,12 @@ declare -A PAIR=()
 for name in "${NAMES[@]}"; do
   for kind in dep prov; do
     key="depends_on"; [[ "$kind" == prov ]] && key="provides_to"
-    while IFS=$'\t' read -r dst role detail; do
+    while IFS=$'\x1f' read -r dst role detail; do
       [[ -n "${dst:-}" ]] || continue
       EDGES+=("$name"$'\t'"$dst"$'\t'"$role"$'\t'"$detail"$'\t'"$kind")
       HAVE["$kind|$name|$dst|$role"]=1
       PAIR["$kind|$name|$dst"]="${PAIR["$kind|$name|$dst"]:-} $role"
-    done < <(fm_items "${STATE[$name]}" "$key")
+    done < <(fm_items "${STATE[$name]}" "$key" | tr '\t' '\037')
   done
 done
 
