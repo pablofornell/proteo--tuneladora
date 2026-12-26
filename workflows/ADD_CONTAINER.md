@@ -39,6 +39,11 @@ the task touches one of its services.
 
 ## Phase A — Agent: scaffolding
 
+**Choose the name first:** `<role>[-<qualifier>][-<nn>]`, as in `ADD_MACHINE.md`
+Phase 1; rules in [`REFERENCES.md`](../REFERENCES.md#machine-names). `<name>` is the name in
+this repo. If the container's own hostname or Docker name differs, leave it as it is and
+record the Docker name in `container_id`.
+
 ```bash
 # LXC    → <parent folder>/CTs/LXC/<name>/
 bash tools/new_machine.sh <name> --type lxc --parent <parent>

@@ -47,7 +47,9 @@ scaffold.
 
 ## Phase 1 — Agent: scaffold the structure
 
-Same as `ADD_MACHINE.md` Phase 1:
+Same as `ADD_MACHINE.md` Phase 1, including the name format
+([`REFERENCES.md`](../REFERENCES.md#machine-names)). For an appliance the qualifier is
+usually the model: `nas-ds923`.
 
 ```bash
 bash tools/new_machine.sh <name> --type bare-metal

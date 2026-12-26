@@ -33,6 +33,13 @@ key-based, non-root way in. Do not attempt to work around them.
 
 ## Phase 1 — Agent: create the structure
 
+**Choose the name first:** `<role>[-<qualifier>][-<nn>]`, for example `monitor` or
+`db-staging`, with no `hef-` prefix. The rules are in
+[`REFERENCES.md`](../REFERENCES.md#machine-names). If the requested name does not follow
+the format, propose one that does and get the operator's confirmation before scaffolding:
+the name becomes the folder, the SSH alias and the key file, so changing it later is
+expensive. This applies to new machines only; never rename an existing one to fit.
+
 ```bash
 # Bare-metal host
 bash tools/new_machine.sh <name> --type bare-metal
