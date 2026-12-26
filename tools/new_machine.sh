@@ -254,6 +254,8 @@ fi
 
 # ── Create structure ───────────────────────────────────────────────────────────
 
+[[ -e "$MACHINES_DIR/.git" ]] || "$SCRIPT_DIR/init_machines.sh"
+
 echo "Creating machine: $MACHINE (type: $MACHINE_TYPE${PARENT:+, parent: $PARENT})"
 echo "Path: $REL_PATH"
 mkdir -p "$VAULT_DIR" "$VAULT_DIR/archive" "$MACHINE_DIR/TOOLS"
@@ -272,11 +274,13 @@ esac
 # There is deliberately no `children:` key — the child list is derived from the
 # directory tree, which is the only source of truth for containment.
 
+# The same goes for parent and type; only a VPS, a root node that is a VM, says so.
+ROOT_VM=""
+[[ "$MACHINE_TYPE" != vm || -n "$PARENT" ]] || ROOT_VM=$'\ntype: vm'
+
 cat > "$MACHINE_DIR/STATE.md" << HEREDOC
 ---
-machine: $MACHINE
-type: $MACHINE_TYPE
-parent: ${PARENT:-null}
+machine: $MACHINE$ROOT_VM
 container_id: null
 connection: $CONNECTION_MODEL
 ssh_alias: $SSH_ALIAS
@@ -287,6 +291,7 @@ os: unknown
 depends_on: []
 provides_to: []
 backups:
+  policy: undecided
   configured: false
   destination: null
   last_verified: null
@@ -314,7 +319,7 @@ last_reconciled: null
 ## Read Next
 
 - \`CONTEXT.md\` — purpose, network, quirks
-- \`vault/02_SERVICES.md\` — service detail
+- \`vault/02_SERVICES.md\` — service index; detail in \`vault/services/<name>.md\`
 - \`vault/04_NOTES.md\` — warnings and scope limits
 HEREDOC
 
@@ -464,9 +469,9 @@ cat > "$VAULT_DIR/02_SERVICES.md" << HEREDOC
 
 ## Active Services
 
-| Service | Status | Port | Config Path | Notes |
-|---------|--------|------|-------------|-------|
-| *(TBD)* | *(TBD)* | *(TBD)* | *(TBD)* | *(TBD)* |
+| Service | Port | Config path | Detail |
+|---------|------|-------------|--------|
+| *(TBD)* | *(TBD)* | *(TBD)* | *(a few lines below, or a link to services/<name>)* |
 HEREDOC
 
 # ── 03_TASK_LOG.md ─────────────────────────────────────────────────────────────

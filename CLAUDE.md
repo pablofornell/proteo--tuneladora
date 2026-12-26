@@ -17,7 +17,8 @@ history). Read by tier (`SPEC.md §3`):
 - **L1, always, before any action:** `tools/fleet.sh brief <machine>` — its `STATE.md`,
   its `CLAUDE.md` and a digest of its parent, in one call. Budget 6 KB for the first two;
   if a machine exceeds it, trim the files rather than read less.
-- **L2, when the task touches a service, config or package:** `vault/02_SERVICES.md`,
+- **L2, when the task touches a service, config or package:** the one
+  `vault/services/<name>.md` it concerns (or `vault/02_SERVICES.md` when there is none),
   `vault/04_NOTES.md`, and `<machine>/CONTEXT.md` when you need the machine's purpose.
 - **L3, investigation only, by `grep`, never a full read:** `vault/03_TASK_LOG.md`,
   `vault/archive/*`, vault notes `00`, `01`, `05`–`09`. Grep the term, read the match,
@@ -80,9 +81,11 @@ question answered with read-only commands needs no entry.
 - Log it with `tools/log_entry.sh --machine <name>`, entry on stdin: all seven fields of
   `SPEC.md §4.1`, `**Verification:**` included, in English. The tool places and rotates it;
   never edit the log by hand. Entries are never deleted or reworded (`§4`, `§6`).
-- Update what the task changed: `STATE.md`, `02_SERVICES.md`, `05_SECURITY.md`, and the
+- Update what the task changed: `STATE.md`, the service's note, `02_SERVICES.md`, `05_SECURITY.md`, and the
   parent's `08_CONTAINERS.md` on child add/remove/move. Bump `last_reconciled` only after
   checking the whole frontmatter against the machine (`tools/reconcile.sh --write` does).
+- Scripts and units: `TOOLS/` is the authority. Edit there, commit in `machines/`, deploy
+  with `tools/deploy.sh`, never by editing on the host (`SPEC.md §8.2`).
 - One writer per machine at a time: when agents ran in parallel, write their updates after
   they return, not from inside them.
 

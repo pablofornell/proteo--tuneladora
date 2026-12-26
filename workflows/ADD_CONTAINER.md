@@ -155,10 +155,11 @@ ssh <parent> "sudo -n docker exec <container_id> sh -c 'whoami'"
 ## Phase D — Agent: finalise
 
 1. **Complete `STATE.md`** with the Phase B data (`SPEC.md §1`): `container_id`, `ip`,
-   `ip_assignment`, `status`, `os`, `connection`, `ssh_alias`, `parent`,
-   `last_reconciled`, plus `depends_on` / `provides_to` for real service relationships.
-   `parent` already carries containment, so do not restate the tree in `depends_on`, and
-   there is **no `children:` key** — `tools/validate.sh` fails the machine if one appears.
+   `ip_assignment`, `status`, `os`, `connection`, `ssh_alias`,
+   `backups.policy`, `last_reconciled`, plus `depends_on` / `provides_to` for real service relationships.
+   The folder already carries containment, so do not restate the tree in `depends_on`, and
+   there is **no `parent:`, `type:` or `children:` key** — `tools/validate.sh` fails the machine if
+   one appears.
    Write `## Services`, `## Open Issues` and `## Read Next`; keep the file small (`SPEC.md §3`).
 
 2. **Populate `CONTEXT.md` and the vault** from discovery:
@@ -218,7 +219,7 @@ tools/fleet_index.sh                    # refresh the generated fleet report
 
 `validate.sh` checks required files, `STATE.md` schema and enums, legacy leftovers
 (the legacy per-machine hierarchy descriptor and the old `06_`/`07_` names are FAILs),
-referential integrity of `parent` / `depends_on` / `provides_to`, a secret scan, task-log
+referential integrity of `depends_on` / `provides_to`, a secret scan, task-log
 length and the L1 budget.
 
 `reconcile.sh` compares `STATE.md` and the parent's `08_CONTAINERS.md` against what the

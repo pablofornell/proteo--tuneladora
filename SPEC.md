@@ -26,8 +26,8 @@ procedure lives in `workflows/`.
 
 One per machine, at the machine folder root: `<machine>/STATE.md`.
 
-It is the single source of truth for identity, network position and topology, and the
-only mandatory read besides the root `CLAUDE.md` and the machine's own `CLAUDE.md`
+It is the single source of truth for what the folder tree cannot say: address, access, OS,
+status, dependencies. Topology is **not** in it (§1.2). It is the only mandatory read besides the root `CLAUDE.md` and the machine's own `CLAUDE.md`
 (§3). It replaces the legacy per-machine `HIERARCHY` descriptor, which is **deleted**
 repo-wide — no machine keeps one.
 
@@ -42,8 +42,6 @@ value does not apply. Optional keys are in §1.4.
 ```yaml
 ---
 machine: hef-net
-type: lxc                      # bare-metal | vm | lxc | docker
-parent: hef-proxmox            # null for root nodes
 container_id: 106              # guest ID on the parent, Docker container name, else null
 connection: proxyjump          # direct | proxyjump | docker-exec
 ssh_alias: hef-net             # null if not reachable yet, and always for docker-exec
@@ -60,6 +58,7 @@ provides_to:
     role: reverse-proxy
     detail: "publishes ups.home.lan -> 192.168.0.22:8088"
 backups:
+  policy: required             # required | none-by-design | undecided
   configured: true
   destination: "hef-nas-4800:/volume1/backups/..."
   last_verified: 2026-08-04
@@ -73,14 +72,19 @@ last_reconciled: 2026-09-12
 
 ### 1.2 Field rules
 
-- **`type` says where a node sits and who controls its lifecycle, not what it does.**
+- **Topology lives only in the folders.** Name, parent, type and children are read from the
+  path by every tool, and `validate.sh` FAILs a `parent:`, `type:` or `children:` key: a
+  copy is one more thing to keep true. The one exception is a root node that is a VM (a
+  VPS), which the path cannot tell from a physical machine: it says `type: vm`. To see it,
+  `tools/fleet.sh list`.
+- **The type says where a node sits and who controls its lifecycle, not what it does.**
   What it does goes in `tags` (§1.4) and `CONTEXT.md`. The four values cover a data
   centre without a new one per product:
 
   | `type` | Use it for | Lifecycle driven from |
   |--------|------------|-----------------------|
   | `bare-metal` | Any physical root node: server, NAS, switch, firewall, appliance | the device itself |
-  | `vm` | A virtual machine on any hypervisor. With `parent: null`, one whose hypervisor is not managed here (VPS, cloud) | the parent, or the provider |
+  | `vm` | A virtual machine on any hypervisor. At the root, one whose hypervisor is not managed here (VPS, cloud) | the parent, or the provider |
   | `lxc` | A system container: own init, own SSH daemon | the parent |
   | `docker` | An application container managed as a machine in its own right (rare, see below) | the parent |
 
@@ -97,13 +101,9 @@ last_reconciled: 2026-09-12
   unique only per hypervisor, so never look a guest up by ID without its parent.
 - **`connection: docker-exec`** means there is no SSH endpoint. `ssh_alias` is `null` and
   commands go through the parent: `ssh <parent> "sudo -n docker exec <container_id> sh -c '<cmd>'"`.
-- **No `children` field.** The child list is derived from the directory tree
-  (`<machine>/VMs/*/`, `<machine>/CTs/LXC/*/`, `<machine>/CTs/Docker/*/`) and is never
-  hand-maintained. A hand-written child list was the single worst source of drift found
-  in the audit; do not reintroduce it in any form.
 - `depends_on` / `provides_to` describe **service-level** relationships only — what this
   machine needs from another to function, and what it serves to another. They are not a
-  restatement of the parent/child tree. `parent` already carries containment.
+  restatement of the parent/child tree.
 - `container_id` is the guest's ID on its parent (a VMID, for a VM or an LXC), the Docker
   container name, or `null` for root nodes.
 - `ip_assignment: none` is for machines with no IP of their own (e.g. a Docker container
@@ -111,9 +111,13 @@ last_reconciled: 2026-09-12
 - `last_reconciled` is the date the **whole** frontmatter was last checked against the live
   machine: by `tools/reconcile.sh --write`, or by hand where the probe cannot run. An
   ordinary task does not move it. `null` means never.
+- **`backups.policy`** separates a decision from a gap: `required`, `none-by-design` (the
+  reason is in `06_BACKUPS.md`), or `undecided`. `validate.sh` warns about an undecided
+  machine, a required backup that is not configured, and a verification older than 60 days.
+  `tools/fleet.sh backups` shows the whole fleet.
 - `backups.last_verified` means a restore or snapshot listing was actually observed —
   not that a job is configured. `configured: true` with a stale `last_verified` is a
-  legitimate and useful state.
+  legitimate and useful state, and shows up as a warning.
 
 ### 1.3 Body
 
@@ -162,7 +166,9 @@ Canonical set, under `<machine>/vault/`:
 07_UPDATES.md
 08_CONTAINERS.md          # parents only (hosts with VMs or containers)
 09_TROUBLESHOOTING.md     # optional
+services/<name>.md        # optional, one per service (§2.3)
 archive/YYYY-QN.md        # rotated-out task log entries (§4)
+archive/services/<name>.md, archive/notes/<YYYY>.md   # dated history (§2.3)
 ```
 
 No other numbered files. A machine that hosts nothing omits `08_`; `09_` is created only
@@ -181,7 +187,8 @@ names, `06_CONTAINERS.md` and `07_TROUBLESHOOTING.md`.
 |------|----------|
 | `00_INDEX.md` | Table of the vault's own files. Navigation only, no state. |
 | `01_SYSTEM_INFO.md` | OS, kernel, hardware, disks, IPs, admin users. |
-| `02_SERVICES.md` | Services: ports, units, config paths, management commands. |
+| `02_SERVICES.md` | Services: what runs and where its detail is (§2.3). |
+| `services/<name>.md` | One service: config paths, management commands, current warnings. |
 | `03_TASK_LOG.md` | The 5 most recent task entries (§4). |
 | `04_NOTES.md` | Free-form observations, quirks, warnings, unresolved uncertainty. |
 | `05_SECURITY.md` | SSH access policy, keys, user accounts, firewall posture. |
@@ -190,6 +197,23 @@ names, `06_CONTAINERS.md` and `07_TROUBLESHOOTING.md`.
 | `08_CONTAINERS.md` | Inventory of hosted VMs/containers and their machine folders; on a Docker host, every container, with or without a folder. |
 | `09_TROUBLESHOOTING.md` | Known failure modes, diagnosis steps, fixes. |
 | `archive/YYYY-QN.md` | Task log entries rotated out of `03_TASK_LOG.md`. |
+
+---
+
+### 2.3 Service notes and budgets
+
+A machine with few services describes them in `02_SERVICES.md`. Once that file or
+`04_NOTES.md` passes its budget, give each service its own note, `services/<name>.md` (a
+lowercase slug), and leave `02_SERVICES.md` as the index that links them. A task then reads
+the index and **one** service.
+
+| File | Budget | Over it |
+|------|--------|---------|
+| `02_SERVICES.md` | 8 KB | move services out to `services/` |
+| `04_NOTES.md`, each `services/<name>.md` | 12 KB | move dated entries that no longer describe the present to `archive/services/<name>.md` or `archive/notes/<YYYY>.md`, verbatim |
+
+`validate.sh` warns over budget and about a service note missing from the index. What
+belongs to one service goes in its note, not in `04_NOTES.md`, which is for the machine.
 
 ---
 
@@ -225,8 +249,10 @@ the file; do not raise the budget.
 
 ### L2 — when the task touches a service, a config file, or a package
 
-- `<machine>/vault/02_SERVICES.md`
-- `<machine>/vault/04_NOTES.md`
+- `<machine>/vault/services/<name>.md`, only for the service at hand (`brief` lists them);
+  without one, `<machine>/vault/02_SERVICES.md`
+- `<machine>/vault/04_NOTES.md`. Over its 12 KB budget, `grep -n '^#'` it and read the
+  sections that matter instead of the whole
 - `<machine>/CONTEXT.md` — purpose, network role, quirks. Read it when the task needs
   the machine's *why*, not just its *what*. It is not L1: it is prose and routinely
   exceeds the L1 budget on its own.
@@ -382,8 +408,7 @@ machines/                           # its own git repo; the workflow repo ignore
         └── Docker/<name>/          # only under the machine running the engine (§1.2)
 ```
 
-A machine's folder path is derived from its `parent` and `type` in `STATE.md`; the tree
-is the authority on containment (§1.2). Scaffold with
+The path is the topology (§1.2). Scaffold with
 `tools/new_machine.sh <name> --type <type> --parent <parent>` — never by hand.
 
 ### 8.1 Drift reconciliation
@@ -397,20 +422,39 @@ Structure drifts. Reconcile when you touch a machine:
 3. `depends_on` / `provides_to` on **both** ends of a relationship you change.
 
 **A guest that moves to another hypervisor** keeps its name and history: move its folder
-under the new parent, update `parent` and `container_id`, fix path-qualified links to it
+under the new parent, update `container_id`, fix path-qualified links to it
 (`grep -rn '<old path>' machines --include='*.md'`, leaving the task log and archives as
 they are), and update both parents' `08_CONTAINERS.md`.
 
-### 8.2 `TOOLS/` and `DEPLOY.map`
+### 8.2 `TOOLS/`, versions and `DEPLOY.map`
 
-Files in `TOOLS/` are snapshots of what is deployed, and `reconcile.sh` compares the two by
-checksum. It finds the deployed copy by convention (`*.sh` in `/usr/local/bin`, units in
-`/etc/systemd/system`, `*.cron` in `/etc/cron.d`, …). For anything else, add
-`TOOLS/DEPLOY.map`, one line per file:
+**The repo copy is the authority.** Change the file in `TOOLS/`, commit it in `machines/`,
+then `tools/deploy.sh push <machine> <file>`. Never edit the deployed copy: if someone did,
+`pull` adopts it or `push --discard-host-edits` replaces it, and until then `push` refuses.
+
+A file's **version is the number of commits that changed it** in the `machines/` repo, so
+nobody maintains a number and an uncommitted file cannot be deployed. Moving a machine's
+folder starts the count again. `deploy.sh status` and
+`reconcile.sh` compare checksums and report each deployed copy as `current vN`,
+`behind vK of vN`, or `edited on the host`.
+
+The deployed path follows a convention (`*.sh` in `/usr/local/bin`, units in
+`/etc/systemd/system`, `*.cron` in `/etc/cron.d`, …). For anything else, and for files in
+subfolders of `TOOLS/`, add `TOOLS/DEPLOY.map`, one line per file:
 
 ```
-site.Caddyfile   /etc/caddy/sites/site.Caddyfile
-helper.py        -
+# <file>            <deployed path>                       [<mode>]  [<command after a deploy>]
+site.Caddyfile      /etc/caddy/sites/site.Caddyfile       0644      sudo -n systemctl reload caddy
+maintenance/job.sh  /usr/local/sbin/job.sh
+helper.py           -
 ```
 
 `-` means the file is not deployed anywhere, for example a helper run from the workstation.
+
+### 8.3 `machines/` is a private repository
+
+The workflow repo may be public; the records never are. `machines/` is a separate git repo
+that the workflow repo ignores, so a commit there stays on this computer until a remote is
+added. `tools/init_machines.sh` creates it on a fresh clone from `templates/machines-repo/`
+and installs two hooks (re-run it to update them): `pre-commit` refuses staged credentials, and `pre-push` refuses any remote
+not approved with `git -C machines config --add tuneladora.privateRemote <url>`.

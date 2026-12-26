@@ -24,7 +24,8 @@ It resolves the folder and prints `STATE.md`, the machine's `CLAUDE.md` and a di
 parent. Skip it if the orchestrator pasted that output into your brief. Then start working.
 
 **L2, only if the task touches a service, a config file or a package:**
-`vault/02_SERVICES.md`, `vault/04_NOTES.md`.
+the one `vault/services/<name>.md` concerned (`brief` lists them; `vault/02_SERVICES.md` when
+there is none), `vault/04_NOTES.md`.
 
 **L3, investigation only, by `grep`, never a full read:** `vault/03_TASK_LOG.md`,
 `vault/archive/*` and the other numbered notes. `grep -n -i '<term>' <file>`, then
@@ -32,7 +33,7 @@ parent. Skip it if the orchestrator pasted that output into your brief. Then sta
 
 ## 2. STATE.md is the source of truth
 
-Never re-derive IP, status, parent or topology from prose in another file. If a vault file
+Parent and type come from the folder. Never re-derive IP, status or topology from prose in another file. If a vault file
 contradicts `STATE.md`, `STATE.md` wins and the contradiction is a finding you report. Its
 keys and closed enums are in `SPEC.md §1.1`; read that section only if you propose a change
 to one of them.
@@ -111,6 +112,7 @@ vault_updates:
   03_TASK_LOG.md: <full entry to append, in the task-log format>
   STATE.md: <fields to change, as key: value lines>   # omit if unchanged
   02_SERVICES.md: <lines>                             # omit if unchanged
+  services/<name>.md: <lines>                         # omit if unchanged
   04_NOTES.md: <lines>                                # omit if unchanged
   05_SECURITY.md: <lines>                             # omit if unchanged
   06_BACKUPS.md: <lines>                              # omit if unchanged

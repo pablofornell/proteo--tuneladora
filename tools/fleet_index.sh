@@ -186,10 +186,10 @@ EOF
 
   for name in "${NAMES[@]}"; do
     local s="${STATE[$name]}" parent
-    parent="$(fm_get "$s" parent)"
+    parent="$(machine_parent "${s%/STATE.md}")"
     printf '| %s | %s | %s | %s | %s | %s | %s |\n' \
       "$(link "$name")" \
-      "$(cell "$(dash "$(fm_get "$s" type)")")" \
+      "$(cell "$(machine_type "${s%/STATE.md}")")" \
       "$( [[ -n "$parent" && "$parent" != "null" ]] && link "$parent" || printf '— (root)' )" \
       "$(cell "$(dash "$(fm_get "$s" ip)")")" \
       "$(cell "$(dash "$(fm_get "$s" status)")")" \
@@ -296,17 +296,21 @@ EOF
 
 ## Posture
 
-### `backups.configured: false`
+### Backups that need attention
 
 EOF
-  local n found_b=0
+  local n found_b=0 rank why
   for name in "${NAMES[@]}"; do
-    if [[ "$(fm_sub "${STATE[$name]}" backups configured)" == "false" ]]; then
-      found_b=1
-      printf -- '- %s\n' "$(link "$name")"
-    fi
+    IFS=$'\t' read -r rank why < <(backup_attention "${STATE[$name]}")
+    [[ "$rank" == 0 ]] || continue
+    found_b=1
+    printf -- '- %s — %s\n' "$(link "$name")" "$why"
   done
-  (( found_b )) || printf -- '- none — every machine declares a configured backup\n'
+  (( found_b )) || printf -- '- none\n'
+  printf '\n### Backups: none by design\n\n'
+  for name in "${NAMES[@]}"; do
+    [[ "$(fm_sub "${STATE[$name]}" backups policy)" != none-by-design ]] || printf -- '- %s\n' "$(link "$name")"
+  done
 
   printf '\n### `auto_updates.configured: false`\n\n'
   local found_u=0 tool

@@ -38,7 +38,7 @@ migrated to the current format. Its `STATE.md`, `vault/04_NOTES.md` and
 | sudoers | Direct edit | May be managed by the appliance OS |
 | File transfer destination | Any writable path | Must be a share registered in the appliance UI |
 
-Appliances are almost always root nodes: `type: bare-metal`, `parent: null`,
+Appliances are almost always root nodes: a folder directly under `machines/`, with
 `connection: direct` in `STATE.md`. `auto_updates.configured: false` with `tool: null` is
 the honest value when firmware updates are manual — record that rather than leaving the
 scaffold.

@@ -64,7 +64,7 @@ The script is the single source of truth for layout (`SPEC.md §8`). It creates:
 put in it.
 
 Then fill `STATE.md` (`SPEC.md §1`) with what is already known and leave the rest honest
-(`unknown` / `null`). There is **no `children:` key** — the folder tree is the topology,
+(`unknown` / `null`). There is **no `parent:`, `type:` or `children:` key** — the folder tree is the topology,
 and a hand-maintained child list is forbidden.
 
 The scaffold writes its own first `vault/03_TASK_LOG.md` entry.

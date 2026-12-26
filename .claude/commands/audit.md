@@ -55,7 +55,7 @@ say who executes:
 | stale-doc (`STATE.md` behind reality) | `vault-writer`, after the operator confirms which side is right |
 | stale-reality (documented intent never applied) | `machine-operator` via `/task <machine> <fix>` |
 | duplication (a `STATE.md` fact restated in prose) | `vault-writer` — delete the prose copy; `STATE.md` is the single source of truth |
-| structural (missing file, dangling `parent`, child missing from the parent's `08_CONTAINERS.md`) | `vault-writer`, or `tools/new_machine.sh` for a whole missing folder |
+| structural (missing file, misplaced folder, child missing from the parent's `08_CONTAINERS.md`) | `vault-writer`, or `tools/new_machine.sh` for a whole missing folder |
 | **secret-leak** (a live value in a vault file) | **operator first** — see below |
 | moved (a guest now runs on another hypervisor) | orchestrator: `git mv` inside `machines/`, then `vault-writer` (`SPEC.md §8.1`) |
 | tooling (the check cannot see a correct record) | `vault-writer`: `TOOLS/DEPLOY.map`, or the Unit cell |

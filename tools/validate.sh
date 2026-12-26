@@ -7,6 +7,8 @@
 # Options:
 #   --quiet            Only print FAIL lines (plus the final summary).
 #   --machine <name>   Validate only this machine folder (repeatable).
+#   --scan <dir>       Only look for credentials, in every text file of <dir> (the
+#                      machines/ pre-commit hook). Exit 1 when it finds one.
 #   -h, --help         Show this help.
 #
 # Checks performed per machine folder:
@@ -15,11 +17,11 @@
 #      vault/07_TROUBLESHOOTING.md).
 #   3. STATE.md frontmatter has every required key, in order, with valid enums;
 #      optional keys (site, tags) are well formed when present.
-#   4. Referential integrity: parent / depends_on / provides_to resolve to
+#   4. Folder location, and referential integrity: depends_on / provides_to resolve to
 #      machine folders that actually exist in the tree.
 #   5. Secret scan over every *.md under machines/.
 #   6. Task-log size (rotation reminder).
-#   7. L1 context budget (STATE.md + CLAUDE.md <= 6 KB).
+#   7. Read budgets: STATE.md + CLAUDE.md, and the L2 notes (SPEC.md §2.3, §3).
 #   8. Dangling documentation references (skips the append-only task log and
 #      vault/archive/*, per SPEC.md §4.3).
 #
@@ -39,6 +41,7 @@ source "$SCRIPT_DIR/lib.sh"
 # ── Parse arguments ────────────────────────────────────────────────────────────
 
 QUIET=0
+SCAN_DIR=""
 ONLY_MACHINES=()
 
 usage() {
@@ -49,6 +52,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --quiet)   QUIET=1; shift ;;
     --machine) [[ -n "${2:-}" ]] || { echo "Error: --machine needs a name" >&2; exit 2; }; ONLY_MACHINES+=("$2"); shift 2 ;;
+    --scan)    [[ -d "${2:-}" ]] || { echo "Error: --scan needs a directory" >&2; exit 2; }; SCAN_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -119,20 +123,6 @@ children_of() {
   done
 }
 
-# Parent of a machine, derived from the directory tree.
-tree_parent_of() {
-  local d="$1" p
-  p="$(dirname "$d")"
-  while [[ "$p" != "$MACHINES_DIR" && "$p" != "/" ]]; do
-    if [[ -n "${DIR_IS_MACHINE[$p]:-}" ]]; then
-      basename "$p"
-      return 0
-    fi
-    p="$(dirname "$p")"
-  done
-  printf 'null'
-}
-
 # ── YAML frontmatter helpers ───────────────────────────────────────────────────
 
 YQ_OK=0
@@ -197,7 +187,7 @@ in_list() {
 # ── Canonical definitions ──────────────────────────────────────────────────────
 
 REQUIRED_STATE_KEYS=(
-  machine type parent container_id connection ssh_alias ip ip_assignment
+  machine container_id connection ssh_alias ip ip_assignment
   status os depends_on provides_to backups auto_updates last_reconciled
 )
 
@@ -212,13 +202,14 @@ LEGACY_RENAMES=(
   "vault/07_TROUBLESHOOTING.md|rename to vault/09_TROUBLESHOOTING.md"
 )
 
-VALID_TYPE=(bare-metal vm lxc docker)
 VALID_CONNECTION=(direct proxyjump docker-exec)
 VALID_IP_ASSIGNMENT=(static dhcp none)
 VALID_STATUS=(running stopped unknown)
 
 TASK_LOG_MAX_ENTRIES=5
 L1_BUDGET_BYTES=6144
+SERVICES_BUDGET_BYTES=8192   # vault/02_SERVICES.md, the index
+NOTE_BUDGET_BYTES=12288      # vault/04_NOTES.md and each vault/services/<name>.md
 
 # ── Check 1 + 2: file layout ───────────────────────────────────────────────────
 
@@ -319,18 +310,34 @@ check_state_frontmatter() {
   fi
 
   # Enum validation.
-  check_enum "$state" type       "${VALID_TYPE[@]}"
   check_enum "$state" connection "${VALID_CONNECTION[@]}"
   check_enum "$state" ip_assignment "${VALID_IP_ASSIGNMENT[@]}"
   check_enum "$state" status     "${VALID_STATUS[@]}"
 
   # Nested mappings.
-  check_subkeys "$state" backups configured destination last_verified
+  check_subkeys "$state" backups policy configured destination last_verified
   check_subkeys "$state" auto_updates configured tool schedule
 
   # There is deliberately no `children` key — the tree is the source of truth.
   if in_list children ${keys[@]+"${keys[@]}"}; then
     report FAIL "$(rel "$state")" "'children:' key is forbidden — the child list is derived from the directory tree"
+  fi
+  if in_list parent ${keys[@]+"${keys[@]}"}; then
+    report FAIL "$(rel "$state")" "'parent:' key is forbidden — the folder already says it (SPEC.md §1.2)"
+  fi
+  if in_list type ${keys[@]+"${keys[@]}"} &&
+     ! [[ "$(machine_parent "$m")" == null && "$(fm_scalar "$state" type)" == vm ]]; then
+    report FAIL "$(rel "$state")" "'type:' key is only legal as 'type: vm' on a root node — the folder already says it (SPEC.md §1.2)"
+  fi
+
+  local policy why; policy="$(fm_sub "$state" backups policy)"
+  if [[ -n "$policy" ]] && ! in_list "$policy" required none-by-design undecided; then
+    report FAIL "$(rel "$state")" "invalid backups.policy '$policy' — expected one of: required none-by-design undecided"
+  elif [[ "$policy" == none-by-design && "$(fm_sub "$state" backups configured)" == true ]]; then
+    report FAIL "$(rel "$state")" "backups.policy is none-by-design but configured is true"
+  else
+    IFS=$'\t' read -r _ why < <(backup_attention "$state")
+    [[ -z "$why" ]] || report WARN "$(rel "$state")" "backups: $why"
   fi
 
   local al; al="$(fm_scalar "$state" ssh_alias)"
@@ -395,31 +402,8 @@ check_references() {
   local state="$m/STATE.md"
   [[ -f "$state" ]] || return 0
 
-  local declared_parent tree_parent tree_type declared_type
-  declared_parent="$(fm_scalar "$state" parent)"
-  tree_parent="$(tree_parent_of "$m")"
-
-  if is_placeholder "$declared_parent"; then
-    if [[ "$tree_parent" != "null" ]]; then
-      report FAIL "$(rel "$state")" "parent is null but the machine lives under '$tree_parent' in the tree"
-    else
-      report PASS "$(rel "$state")" "parent: null (root machine)"
-    fi
-  elif [[ -z "${NAME_TO_DIR[$declared_parent]:-}" ]]; then
-    report FAIL "$(rel "$state")" "parent '$declared_parent' does not resolve to any machine folder"
-  elif [[ "$declared_parent" != "$tree_parent" ]]; then
-    report FAIL "$(rel "$state")" "parent '$declared_parent' contradicts the tree (actual parent: '$tree_parent')"
-  else
-    report PASS "$(rel "$state")" "parent: $declared_parent (matches tree)"
-  fi
-
-  # type must agree with where the folder sits.
-  declared_type="$(fm_scalar "$state" type)"
-  IFS=$'\t' read -r _ tree_type < <(expected_parent_type "$m")
-  if [[ "$tree_type" == unknown ]]; then
+  if [[ "$(expected_parent_type "$m" | cut -f2)" == unknown ]]; then
     report FAIL "$(rel "$m")" "folder is not in a canonical location (SPEC.md §8)"
-  elif [[ "$declared_type" != "$tree_type" ]] && ! { [[ "$tree_parent" == null ]] && root_type_ok "$declared_type"; }; then
-    report FAIL "$(rel "$state")" "type '$declared_type' contradicts the tree ('$tree_type')"
   fi
 
   local key ref unresolved
@@ -467,6 +451,21 @@ check_l1_budget() {
   else
     report PASS "$(rel "$m")" "L1 context ${total} B / ${L1_BUDGET_BYTES} B"
   fi
+}
+
+# L2 notes are read whole, so they have budgets too.
+check_l2_budget() {
+  local m="$1" f size max
+  for f in "$m/vault/02_SERVICES.md" "$m/vault/04_NOTES.md" "$m"/vault/services/*.md; do
+    [[ -f "$f" ]] || continue
+    size="$(file_size "$f")"; max="$NOTE_BUDGET_BYTES"
+    [[ "$f" != */02_SERVICES.md ]] || max="$SERVICES_BUDGET_BYTES"
+    (( size <= max )) || report WARN "$(rel "$f")" "${size} B, over the ${max} B budget — split or archive it (SPEC.md §2.3)"
+    [[ "$f" == */services/* ]] || continue
+    [[ "${f##*/}" =~ ^[a-z0-9][a-z0-9-]*\.md$ ]] || report FAIL "$(rel "$f")" "service note name is not a lowercase slug"
+    grep -qE "services/$(basename "$f" .md)([^a-z0-9-]|\$)" "$m/vault/02_SERVICES.md" 2>/dev/null ||
+      report WARN "$(rel "$f")" "not listed in vault/02_SERVICES.md"
+  done
 }
 
 # ── Check 5: secret scan ───────────────────────────────────────────────────────
@@ -581,7 +580,26 @@ check_dangling_refs() {
   return 0
 }
 
+# Scripts and configuration legitimately mention passwords, so outside Markdown only a
+# literal value assigned to a credential-like name counts, or a private key.
+CODE_SECRET_RE='(password|passwd|secret|token|api_?key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9+/_.!@#%^&*~-]{8,}["'"'"']?[,;]?[[:space:]]*$'
+CODE_EXEMPT_RE='tuneladora: not-a-secret|[:=][[:space:]]*0x[0-9A-Fa-f]{1,8};?[[:space:]]*$|[Rr][Ee][Dd][Aa][Cc][Tt][Ee][Dd]|[:=][[:space:]]*["'"'"']?/|(_FILE|_PATH|_file|_path)["'"'"']?[[:space:]]*[:=]|[:=][[:space:]]*(self|os|args|config|settings|env|process)\.'
+
+scan_dir() {
+  local hits f
+  check_secrets "$1"
+  hits="$(grep -rInE --exclude='*.md' -- '^[[:space:]]*-----BEGIN ([A-Z]+ )*PRIVATE KEY-----' "$1" || true)
+$(grep -rIniE --exclude='*.md' -- "$CODE_SECRET_RE" "$1" | grep -vE -- "$CODE_EXEMPT_RE" || true)"
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    f="${f#"$1"/}"; report FAIL "$(cut -d: -f1,2 <<< "$f")" "possible live secret"
+  done <<< "$hits"
+  [[ $FAIL_COUNT -eq 0 ]]
+}
+
 # ── Main ───────────────────────────────────────────────────────────────────────
+
+if [[ -n "$SCAN_DIR" ]]; then QUIET=1; if scan_dir "$SCAN_DIR"; then exit 0; else exit 1; fi; fi
 
 detect_yq
 index_machines
@@ -614,6 +632,7 @@ for MDIR in "${TARGETS[@]}"; do
   check_references "$MDIR" "$MNAME"
   check_task_log "$MDIR"
   check_l1_budget "$MDIR"
+  check_l2_budget "$MDIR"
   [[ $QUIET -eq 0 ]] && echo
 done
 
@@ -623,6 +642,11 @@ REF_ROOTS=("$REPO_ROOT")
 if [[ ${#ONLY_MACHINES[@]} -gt 0 ]]; then
   SCAN_ROOTS=("${TARGETS[@]}")
   REF_ROOTS=("${TARGETS[@]}")
+fi
+
+# This repo may be public; machine records must never be tracked by it.
+if TRACKED="$(git -C "$REPO_ROOT" ls-files -- machines 2>/dev/null | grep -vx 'machines/.gitkeep')"; then
+  report FAIL "machines" "tracked by the workflow repo: $(head -n 3 <<< "$TRACKED" | paste -sd' ') — git rm --cached"
 fi
 
 [[ $QUIET -eq 0 ]] && echo "── secrets"

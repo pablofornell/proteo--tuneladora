@@ -29,7 +29,19 @@ tools/fleet.sh list --type lxc --under hef-proxmox   # which machines match
 tools/fleet.sh brief hef-net                         # what to read before touching one
 tools/fleet.sh impact hef-net                        # what breaks if it goes down
 tools/fleet.sh run --os debian -- 'uptime'           # inspect many at once, in parallel
+tools/fleet.sh backups                               # who has no backup, and why
 ```
+
+On a fresh clone, create your own records repository first:
+
+```bash
+tools/init_machines.sh       # machines/ becomes a separate, private git repo
+git -C machines add -A && git -C machines commit -m "Start"
+```
+
+This repo ignores `machines/`, so records never reach its remote. Commits in `machines/` stay
+on your computer until you give it a private remote of its own (`SPEC.md §8.3`): **with no
+remote there is no second copy.**
 
 Group machines with the optional `site` and `tags` keys of `STATE.md` (`SPEC.md §1.4`), then
 address them with `--site` and `--tag`. Changes to a group go through `/fleet`: one canary,
@@ -126,6 +138,7 @@ SPEC.md                            # canonical structure — the authority
 AGENTS.md                          # agent entry point and saved-key SSH policy
 CLAUDE.md                          # agent operating rules
 CONTEXT.md / REFERENCES.md / TODO.md
+templates/                         # the private machines/ repo, the weekly drift check
 tools/                             # scaffolding, validation, reconciliation, rotation
 workflows/                         # ADD_*.md, one per kind of thing to onboard
 .claude/
@@ -137,7 +150,7 @@ machines/                          # ONE Obsidian vault, rooted here; separate g
 ├── 00_FLEET.md                    # generated report (tools/fleet_index.sh)
 ├── .obsidian/                     # the single vault config, one only (SPEC.md §7)
 └── <host>/                        # bare-metal host — a root node
-    ├── STATE.md                   # identity, topology, services, open issues (SPEC.md §1)
+    ├── STATE.md                   # access, status, services, open issues (SPEC.md §1)
     ├── CLAUDE.md                  # machine-specific agent rules
     ├── CONTEXT.md                 # purpose, network role, quirks
     ├── REFERENCES.md              # docs, runbooks, vendor links
@@ -153,6 +166,7 @@ machines/                          # ONE Obsidian vault, rooted here; separate g
     │   ├── 07_UPDATES.md
     │   ├── 08_CONTAINERS.md       # parents only — hosts with VMs or containers
     │   ├── 09_TROUBLESHOOTING.md  # optional
+    │   ├── services/<name>.md     # one per service, once 02_SERVICES.md outgrows its budget
     │   └── archive/YYYY-QN.md     # rotated-out task-log entries
     ├── TOOLS/                     # machine-specific scripts and unit files
     ├── VMs/<name>/                # same layout, recursively
@@ -161,8 +175,8 @@ machines/                          # ONE Obsidian vault, rooted here; separate g
         └── Docker/<name>/         # rare: only under the machine running Docker
 ```
 
-The **directory tree is the topology**. There is no `children:` field anywhere: a
-machine's parent is `parent:` in its `STATE.md`, and its children are the folders beneath
+The **directory tree is the topology**. No file repeats it: a
+machine's parent is the folder above it, and its children are the folders beneath
 it. A hand-maintained child list was the worst source of drift found in the audit.
 
 Machines are scaffolded with `tools/new_machine.sh`, never by hand.
@@ -175,13 +189,15 @@ changed.
 
 | Script | What it does |
 |--------|--------------|
-| `fleet.sh list\|path\|brief\|impact\|run` | Query the fleet and inspect many machines in parallel. `--help` lists the selectors. |
+| `fleet.sh list\|path\|brief\|impact\|backups\|run` | Query the fleet and inspect many machines in parallel. `--help` lists the selectors. |
+| `deploy.sh status\|diff\|push\|pull <machine> [file]` | Keeps `TOOLS/` and the deployed copies in step. The repo is the authority, a version is a commit, `push` needs `--yes` (`SPEC.md §8.2`). |
+| `init_machines.sh` | Makes `machines/` a private git repo with safety hooks. Safe to re-run. |
 | `log_entry.sh --machine <name> [--dry-run]` | Adds one task-log entry from stdin: checks the seven fields, scans for secrets, inserts at the top, rotates. |
 | `fleet_index.sh [--output <file>] [--stdout]` | Regenerates `machines/00_FLEET.md`: inventory, dependency graph, unreciprocated edges, backup and update posture, open issues. |
 | `test.sh` | Regression tests for these scripts, against a throwaway fleet with a stubbed `ssh`. Run it after changing any of them. |
 | `new_machine.sh <name> [--type bare-metal\|vm\|lxc\|docker] [--parent <name>] [--hosts-children]` | Scaffolds a machine folder to `SPEC.md`: `STATE.md`, context files, the canonical vault, `archive/`, `TOOLS/`, and an `~/.ssh/config` snippet. `--hosts-children` forces `08_CONTAINERS.md` on an LXC/Docker node that itself hosts machines; bare-metal and VMs always get it. The parent can sit at any depth. |
-| `validate.sh [--quiet] [--machine <name>]...` | Structural validation: required files, `STATE.md` schema and enum validity, legacy leftovers, referential integrity of `parent`/`depends_on`/`provides_to`, a secret scan over every markdown file under `machines/`, task-log length, L1 context budget, and dangling documentation references. Exits 0 when there is no FAIL. |
-| `reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]` | Documentation-vs-reality drift detection over SSH, probing machines in parallel: `STATE.md` ip/status/os/parent/type against the live host, `08_CONTAINERS.md` against `pct`/`qm`, `docker ps` and the folders on disk, usage of every local filesystem, the systemd units named in `STATE.md`, and `TOOLS/` against the deployed copies. Read-only against remote machines; `--write` touches only `last_reconciled:` and `status:`. Exits 0 clean, 1 drift, 2 tool error. |
+| `validate.sh [--quiet] [--machine <name>]...` | Structural validation: required files, `STATE.md` schema and enum validity, legacy leftovers, referential integrity of `depends_on`/`provides_to`, a secret scan over every markdown file under `machines/`, task-log length, read budgets, backup policy, and dangling documentation references. Exits 0 when there is no FAIL. |
+| `reconcile.sh [--machine <name>] [--offline] [--json] [--write] [--jobs <n>]` | Documentation-vs-reality drift detection over SSH, probing machines in parallel: `STATE.md` ip/status/os against the live host, `08_CONTAINERS.md` against `pct`/`qm`, `docker ps` and the folders on disk, usage of every local filesystem, the systemd units named in `STATE.md`, and `TOOLS/` against the deployed copies. Read-only against remote machines; `--write` touches only `last_reconciled:` and `status:`. Exits 0 clean, 1 drift, 2 tool error. |
 | `rotate_tasklog.sh [--dry-run] [--machine <name>] [--keep <n>]` | Keeps the N most recent entries (default 5) in `vault/03_TASK_LOG.md` and **moves** older ones byte-for-byte into `vault/archive/<YYYY>-Q<N>.md`. Verifies byte integrity and restores from backup if it fails. Idempotent. |
 | `setup_tuneladora_control.sh` / `setup_tuneladora_target.sh` | The two halves of SSH onboarding, described above. |
 

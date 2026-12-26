@@ -23,7 +23,8 @@ tools/fleet.sh brief $1
 If the task can interrupt the machine or anything it serves (reboot, network, DNS, storage,
 hypervisor, a shared service), also run `tools/fleet.sh impact $1`.
 
-Escalate to **L2** (`vault/02_SERVICES.md`, `vault/04_NOTES.md`) **only if** the task
+Escalate to **L2** (the one `vault/services/<name>.md` concerned, or `vault/02_SERVICES.md`
+when there is none, and `vault/04_NOTES.md`) **only if** the task
 touches a service, a config file or a package. For anything historical, **L3 by `grep -n`
 only**, never `cat` (`SPEC.md §3`).
 
@@ -80,10 +81,11 @@ No verification, no `success`.
 - **Log entry:** `tools/log_entry.sh --machine $1`, entry on stdin (`SPEC.md §4.1`). It
   checks, places and rotates.
 - **One or two fields or rows:** edit them yourself (`STATE.md`, `02_SERVICES.md`, …).
+- **A script or unit file:** change it in `TOOLS/` and use `tools/deploy.sh` (`SPEC.md §8.2`).
 - **Changes across several notes or machines:** hand the `vault_updates` block to
   `vault-writer`.
 
-`STATE.md` is the single source of truth for ip/status/topology; do not restate it in prose.
+`STATE.md` is the single source of truth for ip/status, and the folder for topology; do not restate it in prose.
 No secret values, locations only: `<redacted YYYY-MM-DD — live value: <location>>`. If a
 child was added, removed or moved, the **parent's** `08_CONTAINERS.md` changes too.
 

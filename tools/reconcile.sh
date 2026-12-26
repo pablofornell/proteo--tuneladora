@@ -11,19 +11,16 @@
 # which touches nothing but `last_reconciled:` and `status:` in STATE.md.
 #
 # What it checks:
-#   * STATE.md ip / status / os / parent / type against the live host and the
-#     directory tree, plus enum validity and depends_on/provides_to resolution.
+#   * STATE.md ip / status / os against the live host, plus enum validity and
+#     depends_on/provides_to resolution. Parent and type come from the tree.
 #   * vault/08_CONTAINERS.md against the hypervisor's pct/qm list and against
 #     the child machine folders on disk (undocumented guests, orphan folders).
 #   * Usage of every local filesystem against a threshold, and the systemd units
 #     named in STATE.md's `## Services` table against the state it documents.
 #   * Containers in the parent's inventory against `docker ps`.
-#   * TOOLS/ against the deployed copies. A repo TOOLS/ copy is NOT evidence of
-#     what is deployed: these are snapshots that nothing keeps in sync, and they
-#     drift silently in both directions. When they differ the tool says so and
-#     stops there — which copy is authoritative is a human judgement, and it is
-#     often the DEPLOYED one that is correct. TOOLS/DEPLOY.map says where a file is
-#     deployed when the naming convention cannot (SPEC.md §8.2).
+#   * TOOLS/ against the deployed copies. The repo copy is the authority: a deployed
+#     copy is current, behind (an older version from git history) or edited on the
+#     host. Fixing it is tools/deploy.sh's job, never this tool's (SPEC.md §8.2).
 #
 # Machines are probed in parallel, one SSH round trip each. A guest is also judged
 # from its parent's guest list, so a guest with no ssh_alias still gets a live status.
@@ -64,7 +61,7 @@ Usage: tools/reconcile.sh [options]
   --machine <name>   Reconcile only this machine (folder name).
   --offline          Skip all SSH. Vault-internal consistency only (no live
                      checks, so no TOOLS/ deployment comparison):
-                     directory tree vs STATE.md parent/type, enum validity,
+                     folder locations, enum validity,
                      depends_on/provides_to resolution, IP collisions,
                      parent 08_CONTAINERS.md vs child folders.
   --json             Machine-readable output (for a cron job or a hook).
@@ -243,63 +240,6 @@ containers_rows() {
 }
 
 # ---------------------------------------------------------------------------
-# TOOLS/ deployment mapping.
-#
-# A file in a machine's TOOLS/ folder is a snapshot of something deployed on the
-# live host. Nothing keeps the two in sync. Map repo basename -> the candidate
-# deployed paths; the remote side picks the first one that actually exists.
-# An unrecognised basename yields NO candidates and is reported UNMAPPED rather
-# than guessed at — a wrong guess would produce a false DRIFT.
-#
-# TOOLS/DEPLOY.map overrides the convention, one "<file> <deployed path>" per line;
-# a path of "-" means the file is not deployed anywhere (a workstation-side helper).
-# ---------------------------------------------------------------------------
-tool_candidates() {
-  local base="$1" map="$2/DEPLOY.map" stem mapped
-  if [[ -f "$map" ]]; then
-    mapped="$(awk -v b="$base" '$1 == b { sub(/^[^ \t]+[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$map")"
-    [[ -z "$mapped" ]] || { printf '%s\n' "$mapped"; return 0; }
-  fi
-  case "$base" in
-    *.sh)
-      printf '/usr/local/bin/%s\n' "$base"
-      ;;
-    *.service|*.timer|*.socket|*.path|*.mount|*.target)
-      printf '/etc/systemd/system/%s\n' "$base"
-      ;;
-    *.cron)
-      # run-parts and cron.d ignore filenames containing a dot, so the deployed
-      # name is the stem; the dotted name is tried second just in case.
-      stem="${base%.cron}"
-      printf '/etc/cron.d/%s\n/etc/cron.daily/%s\n/etc/cron.d/%s\n/etc/cron.daily/%s\n' \
-        "$stem" "$stem" "$base" "$base"
-      ;;
-    *.*)
-      # Unknown extension: no convention to resolve it against.
-      ;;
-    *)
-      # Extensionless: apt.conf.d fragments (50unattended-upgrades, 02periodic),
-      # cron fragments, or a plain script in /usr/local/bin.
-      printf '/etc/apt/apt.conf.d/%s\n/etc/cron.d/%s\n/etc/cron.daily/%s\n/usr/local/bin/%s\n' \
-        "$base" "$base" "$base" "$base"
-      ;;
-  esac
-}
-
-# Files in <machine>/TOOLS worth comparing (skip placeholders and docs).
-tool_files() {
-  local dir="$1"
-  [[ -d "$dir" ]] || return 0
-  find "$dir" -maxdepth 1 -type f -print |
-    while IFS= read -r f; do
-      case "$(basename -- "$f")" in
-        .gitkeep|DEPLOY.map|README*.md|README*.MD) continue ;;
-      esac
-      printf '%s\n' "$f"
-    done | sort
-}
-
-# ---------------------------------------------------------------------------
 # Remote probe. One SSH round trip per machine, read-only commands only.
 # ---------------------------------------------------------------------------
 # remote_probe <alias> <n_units> <unit>... <toolspec>...
@@ -386,7 +326,7 @@ for spec in "$@"; do
       *)     cand=$rest; rest="" ;;
     esac
     [ -z "$cand" ] && continue
-    if [ -f "$cand" ]; then found=$cand; break; fi
+    if [ -f "$cand" ] || sudo -n test -f "$cand" 2>/dev/null; then found=$cand; break; fi
   done
   if [ -z "$found" ]; then
     printf 'TOOL\t%s\t\t\n' "$tname"
@@ -421,8 +361,8 @@ for d in "${MACHINE_DIRS[@]}"; do
   s="$d/STATE.md"
   if [[ -f "$s" ]]; then
     M_STATE["$name"]="$s"
-    M_TYPE["$name"]="$(fm_get "$s" type)"
-    M_PARENT["$name"]="$(fm_get "$s" parent)"
+    M_TYPE["$name"]="$(machine_type "$d")"
+    M_PARENT["$name"]="$(machine_parent "$d")"
     M_IP["$name"]="$(fm_get "$s" ip)"
     M_STATUS["$name"]="$(fm_get "$s" status)"
     M_OS["$name"]="$(fm_get "$s" os)"
@@ -457,29 +397,13 @@ for name in "${MACHINES[@]}"; do
   fi
 
   # `|| true`: read returns non-zero at EOF, which set -e would treat as fatal.
-  IFS=$'\t' read -r exp_parent exp_type < <(expected_parent_type "$d") || true
+  IFS=$'\t' read -r _ exp_type < <(expected_parent_type "$d") || true
 
   # machine: must match the folder name
   doc_machine="$(fm_get "$s" machine)"
   [[ "$doc_machine" == "$name" ]] || \
     report DRIFT "$name" "machine" "$doc_machine" "$name" "STATE.md machine: does not match the folder name"
 
-  # parent: derived from the directory tree, never from a children list
-  doc_parent="${M_PARENT[$name]}"
-  norm_parent="$doc_parent"; is_null "$norm_parent" && norm_parent="null"
-  [[ "$norm_parent" == "$exp_parent" ]] || \
-    report DRIFT "$name" "parent" "$norm_parent" "$exp_parent" "derived from the directory tree"
-
-  # type: must be consistent with where the folder lives
-  doc_type="${M_TYPE[$name]}"
-  case "$doc_type" in
-    bare-metal|vm|lxc|docker) ;;
-    *) report DRIFT "$name" "type" "$doc_type" "bare-metal|vm|lxc|docker" "invalid type value" ;;
-  esac
-  if [[ "$exp_type" != "unknown" && -n "$doc_type" && "$doc_type" != "$exp_type" ]] &&
-     ! { [[ "$exp_parent" == null ]] && root_type_ok "$doc_type"; }; then
-    report DRIFT "$name" "type" "$doc_type" "$exp_type" "directory tree says $exp_type"
-  fi
   [[ "$exp_type" == "unknown" ]] && \
     report WARN "$name" "path" "machines/<host>[/VMs|/CTs/LXC|/CTs/Docker]/<name>" "${d#"$MACHINES_DIR"/}" "folder is not in a canonical location"
 
@@ -506,7 +430,7 @@ for name in "${MACHINES[@]}"; do
   fi
 
   # required keys present
-  for k in machine type parent container_id connection ssh_alias ip ip_assignment status os \
+  for k in machine container_id connection ssh_alias ip ip_assignment status os \
            depends_on provides_to backups auto_updates last_reconciled; do
     fm_has_key "$s" "$k" || \
       report DRIFT "$name" "$k" "present" "missing" "STATE.md is missing a contract key"
@@ -609,7 +533,7 @@ tool_specs_for() {
   local -a cands
   while IFS= read -r tf; do
     [[ -n "$tf" ]] || continue
-    tb="$(basename -- "$tf")"
+    tb="$tf"
     mapfile -t cands < <(tool_candidates "$tb" "$dir")
     [[ "${cands[*]:-}" != "-" ]] || continue
     spec="$tb"
@@ -757,9 +681,7 @@ if (( ! OFFLINE )); then
     done < <(grep '^SVC	' "$out" || true)
 
     # ---- TOOLS/ vs deployed copies -------------------------------------------
-    # Read-only comparison. The tool never copies in either direction and never
-    # names a winner: on hef-proxmox the DEPLOYED copy is the correct one and the
-    # repo snapshot is the dangerous one, which is the opposite of the intuition.
+    # Read-only comparison; tools/deploy.sh does the copying, in either direction.
     while IFS=$'\x1f' read -r _ tname tpath tsum; do
       [[ -z "${tname:-}" ]] && continue
       lsum="${LOCAL_SUM[$tname]:-}"
@@ -777,7 +699,7 @@ if (( ! OFFLINE )); then
       if [[ "$tsum" != "$lsum" ]]; then
         report DRIFT "$name" "TOOLS/$tname" "sha256:${lsum:0:12} (repo)" \
           "repo copy differs from $tpath" \
-          "deployed sha256:${tsum:0:12}; which copy is authoritative is a human decision"
+          "$(tool_verdict "${M_DIR[$name]}/TOOLS/$tname" "$tsum"); see tools/deploy.sh diff $name $tname"
       fi
     done < <(grep '^TOOL	' "$out" | tr '\t' '\037' || true)
 
