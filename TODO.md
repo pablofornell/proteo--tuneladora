@@ -24,6 +24,20 @@ Repository-level follow-ups only. **Per-machine issues do not live here.**
   2. Decide which machines are expected to be off (Steam Deck, `avian`) so they stay quiet.
   3. Copy both files to `~/.config/systemd/user/`, check the path in the service, then
      `systemctl --user enable --now tuneladora-audit.timer`.
+- **Next iteration: warnings that arrive without asking.** Overdue backups are worked out
+  correctly on every run (`backup_attention`, 60 days), but nothing runs by itself and the
+  `Stop` hook reports only FAILs. In this order:
+  1. **Real backup checks.** A read-only script that looks at the backup itself (recent
+     enough, intact) and updates `backups.last_verified` only when it passes. Never renew the
+     date just because a script ran. An occasional test restore stays manual.
+  2. **Due dates.** An optional `due: YYYY-MM-DD` on an open issue in `STATE.md`, with a
+     `validate.sh` warning once it passes.
+  3. **Expected state instead of `status`.** Replace `running`/`stopped` with what is
+     expected, `always-on` or `on-demand`, so that only an always-on machine that is down
+     counts as drift. This also settles step 2 of the weekly drift check above.
+  4. **One weekly message.** The weekly template runs only `reconcile.sh`, so it misses
+     backups and due dates. Add both before installing it, and send only what is new or
+     overdue.
 - **Split the remaining oversized notes** as `hef-docker` and `hef-net` were on 2026-12-26
   (`SPEC.md §2.3`). `tools/validate.sh` lists them; do each when next working there.
 
